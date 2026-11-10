@@ -454,11 +454,69 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
 /// Fits the scan to the template page: corner marks first, printed content as
 /// the fallback. The error of whichever path was tried first is reported when
 /// both refuse, so a wrong-page scan still says "no corner mark near …".
+///
+/// The two paths also meet in the middle: when the marks cannot be found from
+/// the template's own positions (a sheet shifted inside the frame moves every
+/// mark out of its declared window), the content alignment already knows where
+/// the printed grid landed, and that offset is enough to find the marks and fit
+/// them properly. The geometric fit is used only when it agrees with the offset,
+/// so a scan whose corners are genuinely torn off keeps the plain content
+/// reading.
 pub fn register(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Registration> {
     match register_by_marks(page, scan, options) {
         Ok(registration) => Ok(registration),
-        Err(mark_error) => register_by_content(page, scan, options).map_err(|_| mark_error),
+        Err(mark_error) => match register_by_content(page, scan, options) {
+            Ok(shifted) => Ok(register_by_marks_from(page, scan, &shifted, options)
+                .unwrap_or(shifted)),
+            Err(_) => Err(mark_error),
+        },
     }
+}
+
+/// Retries the corner marks from a content-aligned registration.
+///
+/// The marks are searched around where the printed content says they are
+/// instead of where the template alone says, which is what a sheet shifted
+/// inside the frame needs. `None` means the marks could not be located that way
+/// either, and the caller keeps the content reading.
+fn register_by_marks_from(
+    page: &Page,
+    scan: &Gray,
+    approximate: &Registration,
+    options: DetectOptions,
+) -> Option<Registration> {
+    let corners: Vec<Corner> = page
+        .marks
+        .iter()
+        .filter_map(|mark| Corner::of(mark, page))
+        .collect();
+    if corners.len() < 3 {
+        return None;
+    }
+    let found = locate_all(scan, &corners, &approximate.transform, options);
+    if found.iter().filter(|point| point.is_some()).count() < 3 {
+        return None;
+    }
+    if !on_ink(scan, &corners, &found, &approximate.transform, options) {
+        return None;
+    }
+    // A content offset is a pure translation, so it is only a starting point:
+    // the marks are re-located from the fit before the fit is accepted.
+    let mut refined = found;
+    for _ in 0..2 {
+        let probe = fit_consistent(&corners, &refined).ok()?;
+        refined = refine_from(scan, &corners, &probe, &refined, options);
+    }
+    let best = fit_consistent(&corners, &refined).ok()?;
+    // A fit that disagrees with the content offset by more than a couple of
+    // marks has latched onto blobs the printed grid does not explain.
+    let origin = Point::new(0.0, 0.0);
+    let drift = best.transform.apply(origin).distance(approximate.transform.apply(origin));
+    let mark = corners.iter().map(|c| c.size).fold(0.0f64, f64::max);
+    if drift > (mark * best.scale * 2.0).max(40.0) {
+        return None;
+    }
+    finish_from(corners, refined, best).ok()
 }
 
 /// One corner mark, in template space, with everything the searches need.
@@ -711,7 +769,6 @@ fn register_by_marks(page: &Page, scan: &Gray, options: DetectOptions) -> Result
             corners.len()
         )));
     }
-    let mark = corners.iter().map(|c| c.size).fold(0.0f64, f64::max);
 
     // First guess: the template's own positions, which is where a sheet printed
     // and scanned at the template's size puts its marks. When that does not find
@@ -754,6 +811,21 @@ fn register_by_marks(page: &Page, scan: &Gray, options: DetectOptions) -> Result
     // Second pass: from the prediction of the marks that agree, every mark gets
     // one more chance at a tight search radius.
     let coherent = fit_consistent(&corners, &first)?;
+    let refined = refine_from(scan, &corners, &coherent, &first, options);
+    let best = fit_consistent(&corners, &refined)?;
+    finish_from(corners, refined, best)
+}
+
+/// Second pass: re-locates every mark from the prediction of the marks that
+/// agree, at a tight search radius. A mark that is still missing keeps its
+/// first-pass result (`None`), so a torn corner stays dropped.
+fn refine_from(
+    scan: &Gray,
+    corners: &[Corner],
+    coherent: &Coherent,
+    first: &[Option<Point>],
+    options: DetectOptions,
+) -> Vec<Option<Point>> {
     let mut search = DarknessSearch::new();
     let mut refined: Vec<Option<Point>> = Vec::with_capacity(corners.len());
     for (index, corner) in corners.iter().enumerate() {
@@ -773,7 +845,17 @@ fn register_by_marks(page: &Page, scan: &Gray, options: DetectOptions) -> Result
         // there: pass 1 searched a wide window around the raw template position.
         refined.push(hit.or(first[index]));
     }
-    let best = fit_consistent(&corners, &refined)?;
+    refined
+}
+
+/// Builds the final `Registration` from a fitted set of corner marks, refusing a
+/// fit that does not describe a page of this template.
+fn finish_from(
+    corners: Vec<Corner>,
+    refined: Vec<Option<Point>>,
+    best: Coherent,
+) -> Result<Registration> {
+    let mark = corners.iter().map(|c| c.size).fold(0.0f64, f64::max);
     let used: Vec<usize> = (0..corners.len())
         .filter(|i| refined[*i].is_some())
         .collect();
