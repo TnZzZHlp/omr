@@ -14,7 +14,7 @@
 mod common;
 
 use common::{RegistrationSnapshot, Snapshot};
-use omr::{Gray, Options, Recognition, Template};
+use omr::{Gray, Options, Point, Recognition, Template};
 use std::path::{Path, PathBuf};
 
 fn manifest() -> PathBuf {
@@ -192,6 +192,54 @@ fn collect_scans(dir: &Path, out: &mut Vec<PathBuf>) {
         } else if is_scan(&path) {
             out.push(path);
         }
+    }
+}
+
+#[test]
+fn upside_down_scan_preserves_reading_and_maps_to_original_coordinates() {
+    let suite = cases_root().join("1");
+    let scan = suite.join("data/1/1.jpg");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let image = Gray::open(&scan).expect("scan loads");
+    let upside_down = Gray::new(
+        image.width(),
+        image.height(),
+        image.pixels().iter().rev().copied().collect(),
+    )
+    .expect("rotated scan builds");
+    let upright = omr::register_scan(&template, 0, &image, None, Options::default())
+        .expect("upright scan registers");
+    let inverted = omr::register_scan(&template, 0, &upside_down, None, Options::default())
+        .expect("upside-down scan registers");
+    let expected = Snapshot::from_parts(&upright, String::new());
+    let mut actual = Snapshot::from_parts(&inverted, String::new());
+    actual.registration = expected.registration.clone();
+    for (actual, expected) in actual.selections.iter_mut().chain(actual.page_number.iter_mut())
+        .zip(expected.selections.iter().chain(expected.page_number.iter()))
+    {
+        assert!((actual.confidence - expected.confidence).abs() <= 0.02);
+        actual.confidence = expected.confidence;
+    }
+    assert_eq!(actual, expected);
+
+    let extent = template.pages[0].extent().expect("page has an extent");
+    for point in [
+        Point::new(extent.x0, extent.y0),
+        Point::new(extent.x1, extent.y0),
+        Point::new(extent.x0, extent.y1),
+        Point::new(extent.x1, extent.y1),
+        extent.center(),
+    ] {
+        let upright_point = upright.transform.apply(point);
+        let expected_point = Point::new(
+            image.width() as f64 - upright_point.x,
+            image.height() as f64 - upright_point.y,
+        );
+        let actual_point = inverted.transform.apply(point);
+        assert!(
+            actual_point.distance(expected_point) < 1e-6,
+            "{point:?} mapped to {actual_point:?}, expected {expected_point:?} in the original upside-down scan"
+        );
     }
 }
 

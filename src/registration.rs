@@ -463,6 +463,34 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
 /// so a scan whose corners are genuinely torn off keeps the plain content
 /// reading.
 pub fn register(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Registration> {
+    let upright = register_upright(page, scan, options);
+    let rotated = Gray::new(
+        scan.width(),
+        scan.height(),
+        scan.pixels().iter().rev().copied().collect(),
+    )?;
+    let inverted = register_upright(page, &rotated, options);
+    match (upright, inverted) {
+        (Ok(normal), Ok(mut upside_down)) => {
+            let normal_score = crate::orientation::layout_score(page, scan, &normal.transform);
+            let inverted_score =
+                crate::orientation::layout_score(page, &rotated, &upside_down.transform);
+            if inverted_score > normal_score + 2.0 {
+                crate::orientation::restore_coordinates(&mut upside_down, scan);
+                Ok(upside_down)
+            } else {
+                Ok(normal)
+            }
+        }
+        (Err(_), Ok(mut upside_down)) => {
+            crate::orientation::restore_coordinates(&mut upside_down, scan);
+            Ok(upside_down)
+        }
+        (normal, Err(_)) => normal,
+    }
+}
+
+fn register_upright(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Registration> {
     match register_by_marks(page, scan, options) {
         Ok(registration) => Ok(registration),
         Err(mark_error) => match register_by_content(page, scan, options) {
@@ -1373,6 +1401,9 @@ fn darkest_window(
     options: DetectOptions,
     search: &mut DarknessSearch,
 ) -> Option<(f64, usize, usize)> {
+    if x0 > x1 || y0 > y1 {
+        return None;
+    }
     let size = size.max(4.0);
     let window = (size * options.window_ratio.max(0.2) / 2.0)
         .round()
