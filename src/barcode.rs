@@ -1,9 +1,8 @@
 //! Barcode decoding for the candidate-number region (`KSH`).
 //!
-//! The sheets carry Code 128, subset C: a start-C symbol, digit pairs, a
-//! modulo-103 check symbol and a stop pattern. Decoding therefore needs the
-//! element widths in modules, recovered from the column ink profile of the
-//! barcode band.
+//! Sheets carry either a QR code or Code 128, subset C. Code 128 decoding needs
+//! the element widths in modules, recovered from the column ink profile of the
+//! barcode band; QR grids are found and decoded directly from the sampled block.
 
 use crate::error::{Error, Result};
 use rayon::prelude::*;
@@ -29,9 +28,12 @@ const PATTERNS: [&str; 107] = [
 const START_C: usize = 105;
 const STOP: usize = 106;
 
+/// Enlargement applied to the sampled block before QR detection.
+const QR_SCALE: u32 = 5;
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct BarcodeResult {
-    /// Decoded digits, empty when decoding failed.
+    /// Decoded payload, empty when decoding failed.
     pub text: String,
     /// True when the check symbol validated.
     pub check_ok: bool,
@@ -136,6 +138,10 @@ pub fn decode_block(scan: &Gray, transform: &Homography, area: Rect) -> Result<B
         }
     });
 
+    if let Some(qr) = decode_qr(&ink, cols, rows) {
+        return Ok(qr);
+    }
+
     // A barcode row changes from ink to paper many times across the block; a row
     // of text changes a few times and a blank row not at all. Counting those
     // transitions therefore finds the symbol rows even when a line of text is
@@ -239,6 +245,40 @@ pub fn decode_block(scan: &Gray, transform: &Homography, area: Rect) -> Result<B
     }
 
     best.ok_or_else(|| Error::Decode("the barcode could not be decoded".into()))
+}
+
+/// Decodes a QR grid found anywhere in the sampled block.
+///
+/// The block is enlarged before detection: a sticker printed at roughly one
+/// scan pixel per module leaves the grid too coarse for reliable error
+/// correction, while the smoother copied grid can be sampled.
+fn decode_qr(ink: &[f64], cols: usize, rows: usize) -> Option<BarcodeResult> {
+    let pixels: Vec<u8> = ink
+        .iter()
+        .map(|value| (255.0 * (1.0 - value)).round().clamp(0.0, 255.0) as u8)
+        .collect();
+    let source = image::GrayImage::from_raw(cols as u32, rows as u32, pixels)?;
+    let scaled = image::imageops::resize(
+        &source,
+        source.width() * QR_SCALE,
+        source.height() * QR_SCALE,
+        image::imageops::FilterType::Triangle,
+    );
+    let mut image = rqrr::PreparedImage::prepare_from_greyscale(
+        scaled.width() as usize,
+        scaled.height() as usize,
+        |x, y| scaled.get_pixel(x as u32, y as u32)[0],
+    );
+    let grids = image.detect_grids();
+    grids.iter().find_map(|grid| {
+        grid.decode().ok().map(|(_, text)| BarcodeResult {
+            text,
+            check_ok: true,
+            values: Vec::new(),
+            width_error: 0.0,
+            error: None,
+        })
+    })
 }
 
 /// Alternating bar and space widths, measured at the Otsu level of the profile.
