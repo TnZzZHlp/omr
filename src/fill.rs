@@ -24,6 +24,10 @@ use serde::Serialize;
 pub const PATCH_W: usize = 28;
 pub const PATCH_H: usize = 14;
 
+/// Maximum gray-level drop from the lightest cell in a group for a row to
+/// still vote for the clean baseline.
+const BASELINE_MEAN_MARGIN: f64 = 50.0;
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CellMeasure {
     /// Fraction of the cell darker than its column baseline by the ink margin.
@@ -233,20 +237,26 @@ pub fn median_patch(patches: &[Patch]) -> Patch {
 /// already clearly inked are left out before taking the median; otherwise a
 /// strongly marked row would darken the reference and shrink its own contrast.
 pub fn column_baseline(patches: &[&Patch]) -> Option<Patch> {
+    let lightest = patches.iter().map(|p| p.mean()).fold(f64::MIN, f64::max);
+    column_baseline_from(patches, lightest)
+}
+
+fn column_baseline_from(patches: &[&Patch], lightest: f64) -> Option<Patch> {
     if patches.len() < 3 {
         return None;
     }
-    // A printed letter darkens a row's mean by well under 100 levels even in
-    // bold fonts; a pencil mark doubles that. Rows within this band of the
-    // brightest row are clean and vote for the baseline.
     // Score each row by its deep-ink fraction: printed strokes barely move
-    // it, a pencil mark dominates it. Rows like the cleanest one vote.
+    // it, a pencil mark dominates it. Only rows near the cleanest fraction
+    // vote, and only when their mean is near the lightest cell in the group,
+    // so a column whose every row is marked cannot baseline itself.
     let fractions: Vec<f64> = patches.iter().map(|p| deep_ink_fraction(p)).collect();
     let cleanest = fractions.iter().copied().fold(f64::MAX, f64::min);
     let clean: Vec<&Patch> = patches
         .iter()
         .zip(&fractions)
-        .filter(|(_, fraction)| **fraction - cleanest < 0.25)
+        .filter(|(patch, fraction)| {
+            **fraction - cleanest < 0.25 && patch.mean() >= lightest - BASELINE_MEAN_MARGIN
+        })
         .map(|(patch, _)| *patch)
         .collect();
 
@@ -351,10 +361,15 @@ pub fn measure_group(
         .map(|b| b.cells.len())
         .max()
         .unwrap_or(0);
+    let lightest = patches
+        .iter()
+        .flatten()
+        .map(Patch::mean)
+        .fold(f64::MIN, f64::max);
     let baselines: Vec<Option<Patch>> = (0..positions)
         .map(|column| {
             let stacked: Vec<&Patch> = patches.iter().filter_map(|row| row.get(column)).collect();
-            column_baseline(&stacked)
+            column_baseline_from(&stacked, lightest)
         })
         .collect();
 
@@ -365,7 +380,7 @@ pub fn measure_group(
     let clean_counts: Vec<usize> = (0..positions)
         .map(|column| {
             let stacked: Vec<&Patch> = patches.iter().filter_map(|row| row.get(column)).collect();
-            column_clean_count(&stacked)
+            column_clean_count(&stacked, lightest)
         })
         .collect();
 
@@ -400,15 +415,18 @@ fn deep_ink_fraction(patch: &Patch) -> f64 {
 
 /// Number of rows light enough to vote for a column baseline: the same test
 /// `column_baseline` uses to pick its clean rows.
-fn column_clean_count(patches: &[&Patch]) -> usize {
+fn column_clean_count(patches: &[&Patch], lightest: f64) -> usize {
     if patches.len() < 3 {
         return 0;
     }
     let fractions: Vec<f64> = patches.iter().map(|p| deep_ink_fraction(p)).collect();
     let cleanest = fractions.iter().copied().fold(f64::MAX, f64::min);
-    fractions
+    patches
         .iter()
-        .filter(|f| **f - cleanest < 0.25)
+        .zip(fractions.iter())
+        .filter(|(patch, fraction)| {
+            **fraction - cleanest < 0.25 && patch.mean() >= lightest - BASELINE_MEAN_MARGIN
+        })
         .count()
 }
 
