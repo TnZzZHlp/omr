@@ -167,9 +167,22 @@ pub fn decode_block(scan: &Gray, transform: &Homography, area: Rect) -> Result<B
     // a text band is then dropped by the height test below, and an extra band
     // only costs a decode attempt, because a validated check symbol ends the
     // search.
+    // Frames, dashed borders and printed rules can change ink to paper more often than the
+    // symbol itself, so `busiest` is not a safe reference: a dash pattern spanning the whole
+    // block reaches 122 transitions while the bar rows only reach 32, and every fraction of
+    // `busiest` then misses the symbol entirely. Sweep several absolute thresholds as well and
+    // let the check-symbol test reject whatever is not a barcode.
+    let mut thresholds: Vec<usize> = [0.8f64, 0.65, 0.5, 0.4, 0.3]
+        .iter()
+        .map(|f| (busiest as f64 * f) as usize)
+        .collect();
+    for absolute in [48usize, 32, 24, 16, 12, 10] {
+        if absolute < busiest {
+            thresholds.push(absolute);
+        }
+    }
     let mut bands: Vec<(usize, usize)> = Vec::new();
-    for fraction in [0.8f64, 0.65, 0.5, 0.4, 0.3] {
-        let threshold = (busiest as f64 * fraction) as usize;
+    for threshold in thresholds {
         let mut start_row: Option<usize> = None;
         for (y, count) in transitions.iter().enumerate() {
             if *count >= threshold {
