@@ -405,8 +405,37 @@ fn decode_elements(chunks: &[Vec<f64>]) -> BarcodeResult {
                 if module <= 0.0 {
                     continue;
                 }
-                let quantized: Vec<i32> =
+                let mut quantized: Vec<i32> =
                     body.iter().map(|w| (w / module).round() as i32).collect();
+                // Rounding each element independently can leave the total one
+                // module off (a 4-module bar at 4.51 of the estimated width
+                // becomes 5). The symbol still has to span exactly `modules`, so
+                // nudge the single element that sits closest to a boundary of
+                // its width, which is the one rounding was least sure about.
+                let delta = modules as i32 - quantized.iter().sum::<i32>();
+                if delta != 0 && delta.abs() <= 2 {
+                    for _ in 0..delta.abs() {
+                        let step: i32 = if delta > 0 { 1 } else { -1 };
+                        let mut pick: Option<(f64, usize)> = None;
+                        for (index, (w, q)) in body.iter().zip(&quantized).enumerate() {
+                            let next = q + step;
+                            if !(1..=4).contains(&next) {
+                                continue;
+                            }
+                            // Distance from the current quantisation boundary.
+                            let fraction = (w / module) - f64::from(*q);
+                            let slack = if step > 0 { 0.5 - fraction } else { fraction + 0.5 };
+                            if slack < 0.0 {
+                                continue;
+                            }
+                            if pick.map_or(true, |(best, _)| slack < best) {
+                                pick = Some((slack, index));
+                            }
+                        }
+                        let Some((_, index)) = pick else { break };
+                        quantized[index] += step;
+                    }
+                }
                 if quantized.iter().any(|q| !(1..=4).contains(q)) {
                     continue;
                 }

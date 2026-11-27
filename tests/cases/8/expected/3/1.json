@@ -14,6 +14,10 @@
     "needs_review": false,
     "confidence": 1.0
   },
+  "barcode": {
+    "text": "20250036",
+    "check_ok": true
+  },
   "absent": false,
   "selections": [
     {
@@ -451,5 +455,5 @@
     }
   ],
   "review_count": 52,
-  "overlay": "000101ef:ab6afc61bcc47101"
+  "overlay": "00011cae:eb48a12852832656"
 }
