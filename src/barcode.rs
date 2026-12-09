@@ -1,13 +1,13 @@
 //! Barcode decoding for the candidate-number region (`KSH`).
 //!
-//! Sheets carry either a QR code or Code 128, subset C. Code 128 decoding needs
+//! Sheets carry QR, Code 128, or Code 39. Linear barcode decoding needs
 //! the element widths in modules, recovered from the column ink profile of the
 //! barcode band; QR grids are found and decoded directly from the sampled block.
 
 use crate::error::{Error, Result};
-use rayon::prelude::*;
 use crate::geometry::{Homography, Point, Rect};
 use crate::gray::Gray;
+use rayon::prelude::*;
 
 /// Symbol patterns of Code 128 in element widths, indexed by symbol value.
 const PATTERNS: [&str; 107] = [
@@ -25,8 +25,17 @@ const PATTERNS: [&str; 107] = [
     "113141", "114131", "311141", "411131", "211412", "211214", "211232", "2331112",
 ];
 
-const START_C: usize = 105;
 const STOP: usize = 106;
+mod code39;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BarcodeMode {
+    #[default]
+    Auto,
+    QrOnly,
+    LinearOnly,
+    Disabled,
+}
 
 /// Enlargement applied to the sampled block before QR detection.
 const QR_SCALE: u32 = 5;
@@ -35,9 +44,9 @@ const QR_SCALE: u32 = 5;
 pub struct BarcodeResult {
     /// Decoded payload, empty when decoding failed.
     pub text: String,
-    /// True when the check symbol validated.
+    /// True when the symbol validated, including its checksum if required.
     pub check_ok: bool,
-    /// Symbol values in order, start and check included.
+    /// Symbol values in order, including any guards and mandatory checksum.
     pub values: Vec<i32>,
     /// Largest deviation between an element and its module grid, in modules.
     pub width_error: f64,
@@ -66,6 +75,18 @@ impl BarcodeResult {
 /// whose check symbol validates is returned, which is how a real scanner avoids
 /// guessing between equally plausible element widths.
 pub fn decode_block(scan: &Gray, transform: &Homography, area: Rect) -> Result<BarcodeResult> {
+    decode_block_with_mode(scan, transform, area, BarcodeMode::Auto)
+}
+
+pub fn decode_block_with_mode(
+    scan: &Gray,
+    transform: &Homography,
+    area: Rect,
+    mode: BarcodeMode,
+) -> Result<BarcodeResult> {
+    if mode == BarcodeMode::Disabled {
+        return Err(Error::Decode("barcode recognition disabled".into()));
+    }
     if area.width() < 8.0 || area.height() < 4.0 {
         return Err(Error::Decode("barcode area is too small".into()));
     }
@@ -82,8 +103,11 @@ pub fn decode_block(scan: &Gray, transform: &Homography, area: Rect) -> Result<B
     // Structure of arrays: the blend loop loads three contiguous lanes and
     // vectorizes; a tuple-of-three interleaves padding between lanes.
     let col_taps: Option<(Vec<u32>, Vec<u32>, Vec<f64>)> = if affine {
-        let (mut lefts, mut rights, mut weights) =
-            (Vec::with_capacity(cols), Vec::with_capacity(cols), Vec::with_capacity(cols));
+        let (mut lefts, mut rights, mut weights) = (
+            Vec::with_capacity(cols),
+            Vec::with_capacity(cols),
+            Vec::with_capacity(cols),
+        );
         let mut px = transform.apply(Point::new(area.x0, area.y0)).x;
         for _ in 0..cols {
             let x0 = ((px - 0.5).floor() as isize).clamp(0, scan.width() as isize - 1);
@@ -102,9 +126,7 @@ pub fn decode_block(scan: &Gray, transform: &Homography, area: Rect) -> Result<B
     let mut ink = vec![0.0f64; rows * cols];
     let pixels = scan.pixels();
     let stride = scan.width();
-    ink.par_chunks_mut(cols)
-        .enumerate()
-        .for_each(|(y, line)| {
+    ink.par_chunks_mut(cols).enumerate().for_each(|(y, line)| {
         let ty = area.y0 + y as f64;
         match col_taps {
             Some((lefts, rights, weights)) => {
@@ -116,15 +138,20 @@ pub fn decode_block(scan: &Gray, transform: &Homography, area: Rect) -> Result<B
                 let (row_top, row_bottom) = (y0 * stride, y1 * stride);
                 let top_w = 1.0 - fy;
                 let scale = 1.0 / 255.0;
-                for (x, ((&xa, &xb), &fx)) in
-                    lefts.iter().zip(rights.iter()).zip(weights.iter()).enumerate()
+                for (x, ((&xa, &xb), &fx)) in lefts
+                    .iter()
+                    .zip(rights.iter())
+                    .zip(weights.iter())
+                    .enumerate()
                 {
                     let value = &mut line[x];
                     let w_l = 1.0 - fx;
                     let top = (f64::from(pixels[row_top + xa as usize]) * w_l
-                        + f64::from(pixels[row_top + xb as usize]) * fx) * top_w;
+                        + f64::from(pixels[row_top + xb as usize]) * fx)
+                        * top_w;
                     let bottom = (f64::from(pixels[row_bottom + xa as usize]) * w_l
-                        + f64::from(pixels[row_bottom + xb as usize]) * fx) * fy;
+                        + f64::from(pixels[row_bottom + xb as usize]) * fx)
+                        * fy;
                     *value = 255.0 * scale - (top + bottom) * scale;
                 }
             }
@@ -138,8 +165,13 @@ pub fn decode_block(scan: &Gray, transform: &Homography, area: Rect) -> Result<B
         }
     });
 
-    if let Some(qr) = decode_qr(&ink, cols, rows) {
-        return Ok(qr);
+    if mode != BarcodeMode::LinearOnly {
+        if let Some(qr) = decode_qr(&ink, cols, rows) {
+            return Ok(qr);
+        }
+        if mode == BarcodeMode::QrOnly {
+            return Err(Error::Decode("no QR code found".into()));
+        }
     }
 
     // A barcode row changes from ink to paper many times across the block; a row
@@ -242,14 +274,22 @@ pub fn decode_block(scan: &Gray, transform: &Homography, area: Rect) -> Result<B
             for chunk in run_lengths(window, level) {
                 // A symbol can still have a few stray elements at either end, so
                 // the decoder tries the chunk with its edges trimmed as well.
-                let candidate = decode_elements(&[chunk]);
+                let candidate = decode_elements(std::slice::from_ref(&chunk));
                 if candidate.check_ok {
                     return Ok(candidate);
+                }
+                if let Some(code39) = code39::decode(&chunk) {
+                    if best
+                        .as_ref()
+                        .is_none_or(|b| !b.check_ok || code39.width_error < b.width_error)
+                    {
+                        best = Some(code39);
+                    }
                 }
                 if candidate.error.is_none()
                     && best
                         .as_ref()
-                        .map_or(true, |b| candidate.width_error < b.width_error)
+                        .is_none_or(|b| !b.check_ok && candidate.width_error < b.width_error)
                 {
                     best = Some(candidate);
                 }
@@ -398,7 +438,7 @@ fn run_lengths(profile: &[f64], level: f64) -> Vec<Vec<f64>> {
 /// Decodes Code 128 element widths into values, trying the edge trims until
 /// the element count matches a legal symbol layout.
 fn decode_elements(chunks: &[Vec<f64>]) -> BarcodeResult {
-    let mut best: Option<(f64, Vec<i32>)> = None;
+    let mut best: Option<BarcodeResult> = None;
     for chunk in chunks {
         for drop_front in 0..=2usize {
             for drop_back in 0..=2usize {
@@ -437,7 +477,11 @@ fn decode_elements(chunks: &[Vec<f64>]) -> BarcodeResult {
                             }
                             // Distance from the current quantisation boundary.
                             let fraction = (w / module) - f64::from(*q);
-                            let slack = if step > 0 { 0.5 - fraction } else { fraction + 0.5 };
+                            let slack = if step > 0 {
+                                0.5 - fraction
+                            } else {
+                                fraction + 0.5
+                            };
                             if slack < 0.0 {
                                 continue;
                             }
@@ -461,17 +505,21 @@ fn decode_elements(chunks: &[Vec<f64>]) -> BarcodeResult {
                     .map(|(w, q)| (w - module * f64::from(*q)).abs())
                     .fold(0.0f64, f64::max)
                     / module;
-                if best.as_ref().map_or(true, |b| error < b.0) {
-                    best = Some((error, quantized));
+                let decoded = decode_symbols(&quantized, error);
+                if best.as_ref().is_none_or(|current| {
+                    (decoded.check_ok && !current.check_ok)
+                        || (decoded.check_ok == current.check_ok
+                            && decoded.width_error < current.width_error)
+                }) {
+                    best = Some(decoded);
                 }
             }
         }
     }
+    best.unwrap_or_else(|| BarcodeResult::failed("element widths do not fit a Code 128 grid"))
+}
 
-    let Some((width_error, quantized)) = best else {
-        return BarcodeResult::failed("element widths do not fit a Code 128 grid");
-    };
-
+fn decode_symbols(quantized: &[i32], width_error: f64) -> BarcodeResult {
     let mut values = Vec::new();
     let mut index = 0;
     while index + 6 <= quantized.len() {
@@ -520,47 +568,155 @@ fn decode_elements(chunks: &[Vec<f64>]) -> BarcodeResult {
 /// the width fit, kept so the caller can prefer the tightest of several
 /// hypotheses.
 fn decode_values(values: Vec<i32>, width_error: f64) -> BarcodeResult {
-    let Some(&first) = values.first() else {
-        return BarcodeResult::failed("barcode has no start symbol");
+    let decoded = decode_payload(&values);
+    let check_ok = decoded.is_ok();
+    let (text, error) = match decoded {
+        Ok(text) => (text, None),
+        Err(msg) => (String::new(), Some(msg)),
     };
-    if first as usize != START_C {
-        return BarcodeResult {
-            text: String::new(),
-            check_ok: false,
-            values,
-            width_error,
-            error: Some("barcode does not start with Code 128 subset C".into()),
-        };
-    }
-
-    let payload: Vec<i32> = values
-        .iter()
-        .copied()
-        .skip(1)
-        .take_while(|v| (0..100).contains(v))
-        .collect();
-    let Some((&check, data)) = payload.split_last() else {
-        return BarcodeResult::failed("barcode carries no data symbols");
-    };
-
-    let mut sum = first;
-    for (position, value) in data.iter().enumerate() {
-        sum += value * (position as i32 + 1);
-    }
-    let check_ok = sum % 103 == check;
-
     BarcodeResult {
-        text: data.iter().map(|value| format!("{value:02}")).collect(),
+        text,
         check_ok,
         values,
         width_error,
-        error: if check_ok {
-            None
+        error,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeSet {
+    A,
+    B,
+    C,
+}
+
+fn decode_payload(values: &[i32]) -> std::result::Result<String, String> {
+    use CodeSet::{A, B, C};
+    let [start, data @ .., check, 106] = values else {
+        return Err("missing Code 128 start, check or stop".into());
+    };
+    let mut set = match start {
+        103 => A,
+        104 => B,
+        105 => C,
+        _ => return Err("invalid Code 128 start".into()),
+    };
+    if data.is_empty() || data.iter().any(|v| !(0..=102).contains(v)) {
+        return Err("invalid Code 128 payload".into());
+    }
+    let sum = data
+        .iter()
+        .enumerate()
+        .fold(*start % 103, |sum, (i, value)| {
+            (sum + value * ((i + 1) % 103) as i32) % 103
+        });
+    if *check != sum {
+        return Err(format!(
+            "check symbol {check} does not match computed {sum}"
+        ));
+    }
+    let mut text = String::new();
+    let mut shift = false;
+    let mut upper = false;
+    let mut upper_shift = false;
+    for (i, &value) in data.iter().enumerate() {
+        let active = if shift {
+            if set == A {
+                B
+            } else {
+                A
+            }
         } else {
-            Some(format!(
-                "check symbol {check} does not match computed {}",
-                sum % 103
-            ))
-        },
+            set
+        };
+        if shift && value > 95 {
+            return Err("Code 128 SHIFT must precede a data character".into());
+        }
+        if active == C && value < 100 {
+            text.push(char::from(b'0' + (value / 10) as u8));
+            text.push(char::from(b'0' + (value % 10) as u8));
+        } else if value <= 95 {
+            let ascii = if active == A && value >= 64 {
+                value - 64
+            } else {
+                value + 32
+            };
+            text.push(char::from(
+                (ascii + if upper ^ upper_shift { 128 } else { 0 }) as u8,
+            ));
+            shift = false;
+            upper_shift = false;
+        } else {
+            match (active, value) {
+                (_, 102) => {
+                    if i != 0 {
+                        text.push('\u{1d}');
+                    }
+                }
+                (A | B, 96 | 97) => {}
+                (A | B, 98) => shift = true,
+                (A | B, 99) => set = C,
+                (A | C, 100) => set = B,
+                (B | C, 101) => set = A,
+                (B, 100) | (A, 101) => {
+                    if upper_shift {
+                        upper = !upper;
+                        upper_shift = false;
+                    } else {
+                        upper_shift = true;
+                    }
+                }
+                _ => return Err("invalid Code 128 control symbol".into()),
+            }
+        }
+    }
+    if shift || upper_shift || text.is_empty() {
+        return Err("incomplete Code 128 payload".into());
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(start: i32, data: &[i32]) -> BarcodeResult {
+        let check = (start
+            + data
+                .iter()
+                .enumerate()
+                .map(|(i, value)| (i as i32 + 1) * value)
+                .sum::<i32>())
+            % 103;
+        let widths = [start]
+            .into_iter()
+            .chain(data.iter().copied())
+            .chain([check, STOP as i32])
+            .flat_map(|value| {
+                PATTERNS[value as usize]
+                    .bytes()
+                    .map(|b| f64::from(b - b'0') * 2.5)
+            })
+            .collect();
+        decode_elements(&[widths])
+    }
+
+    #[test]
+    fn code_128_a_with_shift() {
+        let result = decode(103, &[33, 65, 98, 65, 58]);
+        assert!(result.check_ok);
+        assert_eq!(result.text, "A\x01aZ");
+    }
+
+    #[test]
+    fn code_128_b_switches_to_c_then_a() {
+        let result = decode(104, &[65, 99, 12, 98, 101, 58, 100, 90]);
+        assert!(result.check_ok);
+        assert_eq!(result.text, "a1298Zz");
+    }
+
+    #[test]
+    fn code_128_rejects_incorrect_check_symbol() {
+        assert!(!decode_values(vec![104, 65, 0, 106], 0.0).check_ok);
     }
 }

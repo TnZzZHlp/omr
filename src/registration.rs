@@ -217,23 +217,21 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
             }
         });
     let mut blur = vec![0u16; w * h];
-    blur.par_chunks_mut(w)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let src = y * w;
-            let mut acc = 0u16;
-            for dx in 0..2 {
-                acc += vblur[src + dx];
+    blur.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let src = y * w;
+        let mut acc = 0u16;
+        for dx in 0..2 {
+            acc += vblur[src + dx];
+        }
+        for (x, slot) in row.iter_mut().enumerate() {
+            let add = (x + 2).min(w - 1);
+            acc += vblur[src + add];
+            if x >= 3 {
+                acc -= vblur[src + x - 3];
             }
-            for (x, slot) in row.iter_mut().enumerate() {
-                let add = (x + 2).min(w - 1);
-                acc += vblur[src + add];
-                if x >= 3 {
-                    acc -= vblur[src + x - 3];
-                }
-                *slot = acc;
-            }
-        });
+            *slot = acc;
+        }
+    });
     // integral[i * (w + 1) + j] = sum of blur over rows 0..i, columns 0..j.
     // Two passes: row sums in parallel (independent), then the serial column
     // prefix over h rows — each step is one u32 add per cell over a contiguous
@@ -327,9 +325,7 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
             ],
             cells: cells
                 .iter()
-                .map(|c| {
-                    [c.x0 as i32, c.y0 as i32, c.x1 as i32, c.y1 as i32]
-                })
+                .map(|c| [c.x0 as i32, c.y0 as i32, c.x1 as i32, c.y1 as i32])
                 .collect(),
             area_area: area.width() * area.height(),
             cell_area: cells.iter().map(|c| c.width() * c.height()).sum(),
@@ -377,10 +373,7 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
         // ink = 2 * blur - 1 inside cells and gaps, so the difference of the
         // two means is twice the difference of the blur means; blur stores the
         // raw sum over 45 taps, so the means divide by 45 once here.
-        Some(
-            2.0 * (cell_sum as f64 / cell_area - gap_sum as f64 / gap_area)
-                / 45.0,
-        )
+        Some(2.0 * (cell_sum as f64 / cell_area - gap_sum as f64 / gap_area) / 45.0)
     };
 
     let span = 600i32;
@@ -402,11 +395,13 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
         .reduce(
             || None,
             |a, b| match (a, b) {
-                (Some(a), Some(b)) => Some(if b.0 > a.0 || (b.0 == a.0 && (b.2, b.1) < (a.2, a.1)) {
-                    b
-                } else {
-                    a
-                }),
+                (Some(a), Some(b)) => {
+                    Some(if b.0 > a.0 || (b.0 == a.0 && (b.2, b.1) < (a.2, a.1)) {
+                        b
+                    } else {
+                        a
+                    })
+                }
                 (a, b) => a.or(b),
             },
         );
@@ -490,12 +485,17 @@ pub fn register(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Regi
     }
 }
 
-fn register_upright(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Registration> {
+pub(crate) fn register_upright(
+    page: &Page,
+    scan: &Gray,
+    options: DetectOptions,
+) -> Result<Registration> {
     match register_by_marks(page, scan, options) {
         Ok(registration) => Ok(registration),
         Err(mark_error) => match register_by_content(page, scan, options) {
-            Ok(shifted) => Ok(register_by_marks_from(page, scan, &shifted, options)
-                .unwrap_or(shifted)),
+            Ok(shifted) => {
+                Ok(register_by_marks_from(page, scan, &shifted, options).unwrap_or(shifted))
+            }
             Err(_) => Err(mark_error),
         },
     }
@@ -539,7 +539,10 @@ fn register_by_marks_from(
     // A fit that disagrees with the content offset by more than a couple of
     // marks has latched onto blobs the printed grid does not explain.
     let origin = Point::new(0.0, 0.0);
-    let drift = best.transform.apply(origin).distance(approximate.transform.apply(origin));
+    let drift = best
+        .transform
+        .apply(origin)
+        .distance(approximate.transform.apply(origin));
     let mark = corners.iter().map(|c| c.size).fold(0.0f64, f64::max);
     if drift > (mark * best.scale * 2.0).max(40.0) {
         return None;
@@ -635,17 +638,15 @@ fn locate_one(
         // escalation widens past that, repeating it would find exactly what the
         // previous attempt found; only the darkness window grows.
         let span = stamp_span(size, &attempt);
-        let attempt_patch = if last_span == Some(span) { None } else { corner.patch };
+        let attempt_patch = if last_span == Some(span) {
+            None
+        } else {
+            corner.patch
+        };
         last_span = Some(span);
-        if let Some(point) = locate_mark(
-            scan,
-            expected,
-            size,
-            attempt_patch,
-            window,
-            attempt,
-            search,
-        ) {
+        if let Some(point) =
+            locate_mark(scan, expected, size, attempt_patch, window, attempt, search)
+        {
             return Some(point);
         }
     }
@@ -668,10 +669,7 @@ struct Coherent {
 /// the marks that agree instead of splitting the difference. Three agreeing
 /// marks are enough for an affine fit, which is what is left when a fold hides
 /// a corner.
-fn fit_consistent(
-    corners: &[Corner],
-    points: &[Option<Point>],
-) -> Result<Coherent> {
+fn fit_consistent(corners: &[Corner], points: &[Option<Point>]) -> Result<Coherent> {
     let mut active: Vec<usize> = (0..corners.len())
         .filter(|i| points[*i].is_some())
         .collect();
@@ -748,8 +746,7 @@ fn on_ink(
         .zip(corners)
         .filter(|(point, corner)| {
             point.is_some_and(|p| {
-                mark_ink(scan, p, (corner.size * scale).max(4.0))
-                    >= options.min_mark_darkness * 1.5
+                mark_ink(scan, p, (corner.size * scale).max(4.0)) >= options.min_mark_darkness * 1.5
             })
         })
         .count()
@@ -810,11 +807,7 @@ fn register_by_marks(page: &Page, scan: &Gray, options: DetectOptions) -> Result
     // the darkest window it can reach even where the page has no mark at all.
     let template_box = bounding_box(corners.iter().map(|c| c.point));
     let mut attempt = locate_all(scan, &corners, &Homography::identity(), options);
-    let mut error = Some(no_marks_error(
-        &corners,
-        &attempt,
-        &Homography::identity(),
-    ));
+    let mut error = Some(no_marks_error(&corners, &attempt, &Homography::identity()));
     if attempt.iter().filter(|p| p.is_some()).count() < 3 {
         for scale in [0.97f64, 1.03] {
             let guess = fit_box_to_scan(template_box, scale, scan);
@@ -935,9 +928,7 @@ fn no_marks_error(corners: &[Corner], found: &[Option<Point>], guess: &Homograph
         }
         // Everything was located, but the marks do not hold enough ink to be the
         // page's own corners.
-        None => Error::Registration(
-            "the corner marks are not on ink where they were found".into(),
-        ),
+        None => Error::Registration("the corner marks are not on ink where they were found".into()),
     }
 }
 
@@ -1115,14 +1106,15 @@ fn locate_by_patch(
     // corner, and the response surface is smooth enough that two stages find it.
     let coarse = 6;
     let stats = StampStats::build(patch);
-    let points = (-span..=span)
-        .step_by(coarse as usize)
-        .flat_map(|dy| (-span..=span).step_by(coarse as usize).map(move |dx| (centre_x + dx, centre_y + dy)));
+    let points = (-span..=span).step_by(coarse as usize).flat_map(|dy| {
+        (-span..=span)
+            .step_by(coarse as usize)
+            .map(move |dx| (centre_x + dx, centre_y + dy))
+    });
     let best = correlation_grid(scan, patch, &stats, points);
     let best = if let Some((_, bx, by)) = best {
         let fine = coarse.min(4);
-        let points = (-fine..=fine)
-            .flat_map(|dy| (-fine..=fine).map(move |dx| (bx + dx, by + dy)));
+        let points = (-fine..=fine).flat_map(|dy| (-fine..=fine).map(move |dx| (bx + dx, by + dy)));
         correlation_grid(scan, patch, &stats, points).map_or(best, |fine_best| {
             if fine_best.0 > best.unwrap_or((0.0, 0, 0)).0 {
                 Some(fine_best)
@@ -1255,8 +1247,7 @@ fn correlation(scan: &Gray, x: isize, y: isize, patch: &Gray2) -> f64 {
     }
     // Integer accumulators: the stamp is fixed and small, so the products fit
     // easily in u64 and the loop vectorizes without float dependencies.
-    let (mut sum_p, mut sum_s, mut sum_pp, mut sum_ss, mut sum_ps) =
-        (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut sum_p, mut sum_s, mut sum_pp, mut sum_ss, mut sum_ps) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let patch_pixels = &patch.pixels;
     let pw = patch.width;
     let pixels = scan.pixels();
@@ -1292,8 +1283,14 @@ fn correlation(scan: &Gray, x: isize, y: isize, patch: &Gray2) -> f64 {
             }
         }
     }
-    let (sum_p, sum_s, sum_pp, sum_ss, sum_ps, n) =
-        (sum_p as f64, sum_s as f64, sum_pp as f64, sum_ss as f64, sum_ps as f64, n as f64);
+    let (sum_p, sum_s, sum_pp, sum_ss, sum_ps, n) = (
+        sum_p as f64,
+        sum_s as f64,
+        sum_pp as f64,
+        sum_ss as f64,
+        sum_ps as f64,
+        n as f64,
+    );
     let cov = sum_ps - sum_p * sum_s / n;
     let var_p = sum_pp - sum_p * sum_p / n;
     let var_s = sum_ss - sum_s * sum_s / n;
@@ -1385,8 +1382,17 @@ fn darkness_mark(
     let y1 = ((expected.y + radius).ceil() as usize).min(scan.height().saturating_sub(1));
     darkest_window(scan, x0, y0, x1, y1, size, options, search)
         .filter(|(darkness, _, _)| *darkness >= options.min_mark_darkness)
-        .map(|(_, cx, cy)| refine_center(scan, cx as isize, cy as isize,
-            (size * options.window_ratio.max(0.2) / 2.0).round().max(1.0) as isize, options))
+        .map(|(_, cx, cy)| {
+            refine_center(
+                scan,
+                cx as isize,
+                cy as isize,
+                (size * options.window_ratio.max(0.2) / 2.0)
+                    .round()
+                    .max(1.0) as isize,
+                options,
+            )
+        })
 }
 
 /// The darkest sampling window inside the box `(x0,y0)..(x1,y1)`, returning
@@ -1455,7 +1461,9 @@ fn darkness_mark_in_bounds(
         scan,
         cx as isize,
         cy as isize,
-        (size * options.window_ratio.max(0.2) / 2.0).round().max(1.0) as isize,
+        (size * options.window_ratio.max(0.2) / 2.0)
+            .round()
+            .max(1.0) as isize,
         options,
     ))
 }
@@ -1501,7 +1509,15 @@ pub fn locate_mark_for_test(
     patch: Option<&Gray2>,
     options: DetectOptions,
 ) -> Option<Point> {
-    locate_mark(scan, expected, size, patch, None, options, &mut DarknessSearch::new())
+    locate_mark(
+        scan,
+        expected,
+        size,
+        patch,
+        None,
+        options,
+        &mut DarknessSearch::new(),
+    )
 }
 
 /// Integral image of the inverted scan, so the darkness search can price a

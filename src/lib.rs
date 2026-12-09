@@ -36,6 +36,7 @@ pub mod error;
 pub mod fill;
 pub mod geometry;
 pub mod gray;
+mod layout;
 mod orientation;
 pub mod recognize;
 pub mod registration;

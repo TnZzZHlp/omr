@@ -62,7 +62,7 @@ pub fn annotate(
             for cell in &block.cells {
                 draw::quad(
                     &mut image,
-                    quad_of(transform, cell.rect),
+                    quad_of(&recognition.response_transform, cell.rect),
                     thickness,
                     draw::OUTLINE,
                 );
@@ -71,6 +71,10 @@ pub fn annotate(
     }
 
     for block in &page.blocks {
+        let transform = match block.kind {
+            BlockKind::Question | BlockKind::CandidateNumber => &recognition.response_transform,
+            _ => transform,
+        };
         match block.kind {
             BlockKind::Question => {
                 if let Some(selection) =

@@ -218,7 +218,7 @@ impl Template {
     /// generator's quirks: multi-line tags, very long base64 attributes and
     /// non-standard trailing bits in the base64 payloads.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let text = decode_xml(bytes)?;
+        let text = decode_legacy_text(bytes)?;
         let mut reader = quick_xml::Reader::from_str(&text);
         reader.config_mut().check_end_names = false;
         // The generator writes multi-line tags and very long base64 attributes;
@@ -510,7 +510,7 @@ impl AttrMap {
 /// Decodes the document to UTF-8. The declaration says GB2312, which is a
 /// subset of GBK, so the bytes are transcoded through GBK; a UTF-8 document
 /// decodes through `from_utf8` first.
-fn decode_xml(bytes: &[u8]) -> Result<String> {
+pub fn decode_legacy_text(bytes: &[u8]) -> Result<String> {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) || std::str::from_utf8(bytes).is_ok() {
         return String::from_utf8(bytes.to_vec())
             .map_err(|e| Error::Template(format!("utf-8: {e}")));

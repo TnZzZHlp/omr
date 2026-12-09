@@ -215,12 +215,11 @@ fn blocks_of(root: &Root, key: &str) -> Result<Vec<Block>> {
             // reading instead.
             4 if is_barcode_area(item) => BlockKind::Barcode,
             4 => BlockKind::CandidateNumber,
-            other => {
-                return Err(Error::Template(format!(
-                    "unsupported information item {} (lx {other})",
-                    item.sbx
-                )))
-            }
+            // Non-OMR information items such as subject (`KMH`, lx=1) or
+            // student name (`XM`, lx=7) crop/OCR regions carry no fill bubbles
+            // and are skipped, matching how `dtcqks` and XML `BlockKind::Other`
+            // are handled.
+            _ => continue,
         };
         blocks.extend(item_blocks(item, kind, "2")?);
     }

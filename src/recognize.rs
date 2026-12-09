@@ -1,6 +1,6 @@
 //! End-to-end recognition: register the scan, then read every declared block.
 
-use crate::barcode::{self, BarcodeResult};
+use crate::barcode::{self, BarcodeMode, BarcodeResult};
 use crate::error::{Error, Result};
 use crate::fill::{self, CellMeasure, DecideOptions, MeasureOptions, ReviewReason};
 use crate::geometry::{Homography, Rect};
@@ -17,6 +17,38 @@ pub struct Options {
     pub registration: DetectOptions,
     pub measure: MeasureOptions,
     pub decide: DecideOptions,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScanControls {
+    pub check_back_flip: bool,
+    pub use_template_density: bool,
+    pub barcode_mode: BarcodeMode,
+}
+
+impl Default for ScanControls {
+    fn default() -> Self {
+        Self {
+            check_back_flip: true,
+            use_template_density: true,
+            barcode_mode: BarcodeMode::Auto,
+        }
+    }
+}
+
+pub struct RecognitionPool(rayon::ThreadPool);
+
+impl RecognitionPool {
+    pub fn new(threads: usize) -> std::result::Result<Self, rayon::ThreadPoolBuildError> {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map(Self)
+    }
+
+    pub fn install<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        self.0.install(work)
+    }
 }
 
 /// One answered or blank question.
@@ -142,6 +174,8 @@ pub struct Recognition {
     /// readings back onto the scan.
     #[serde(skip)]
     pub transform: Homography,
+    #[serde(skip)]
+    pub response_transform: Homography,
 }
 
 /// Registers `scan` against template page `page_index` and reads it.
@@ -154,6 +188,24 @@ pub fn register_scan(
     scan: &Gray,
     crop: Option<Rect>,
     options: Options,
+) -> Result<Recognition> {
+    register_scan_with(
+        template,
+        page_index,
+        scan,
+        crop,
+        options,
+        ScanControls::default(),
+    )
+}
+
+pub fn register_scan_with(
+    template: &Template,
+    page_index: usize,
+    scan: &Gray,
+    crop: Option<Rect>,
+    options: Options,
+    controls: ScanControls,
 ) -> Result<Recognition> {
     let page = template
         .page(page_index)
@@ -168,19 +220,40 @@ pub fn register_scan(
     // default would reject real marks on lighter scans and the threshold
     // relaxes to a floor.
     let mut registration_options = options.registration;
-    if let Some(minrate) = template.mark_minrate {
+    if let Some(minrate) = template
+        .mark_minrate
+        .filter(|_| controls.use_template_density)
+    {
         if minrate < 1.0 {
             let relaxed = if minrate > 0.0 {
                 minrate * 255.0 * 0.6
             } else {
                 40.0
             };
-            registration_options.min_mark_darkness =
-                registration_options.min_mark_darkness.min(relaxed.max(40.0));
+            registration_options.min_mark_darkness = registration_options
+                .min_mark_darkness
+                .min(relaxed.max(40.0));
         }
     }
-    let registration = registration::register(page, &work, registration_options)?;
-    let mut recognition = read_page(page, &work, &registration.transform, options);
+    let registration = if controls.check_back_flip {
+        registration::register(page, &work, registration_options)?
+    } else {
+        registration::register_upright(page, &work, registration_options)?
+    };
+    let transform = &registration.transform;
+    let response_transform = if registration.mode == AlignmentMode::CornerRegistered {
+        crate::layout::response_transform(page, &work, transform)
+    } else {
+        *transform
+    };
+    let mut recognition = read_page(
+        page,
+        &work,
+        transform,
+        &response_transform,
+        options,
+        controls.barcode_mode,
+    );
     recognition.registration = RegistrationInfo::from(&registration);
     recognition.registration.mode = registration.mode;
     recognition.template_id = template.id.clone();
@@ -203,19 +276,35 @@ pub fn read_with_transform(
     let page = template
         .page(page_index)
         .ok_or_else(|| Error::Template(format!("template has no page {page_index}")))?;
-    let mut recognition = read_page(page, scan, &transform, options);
+    let mut recognition = read_page(
+        page,
+        scan,
+        &transform,
+        &transform,
+        options,
+        BarcodeMode::Auto,
+    );
     recognition.template_id = template.id.clone();
     Ok(recognition)
 }
 
 /// Reads with corner-mark evidence assumed.
-fn read_page(page: &Page, scan: &Gray, transform: &Homography, options: Options) -> Recognition {
+fn read_page(
+    page: &Page,
+    scan: &Gray,
+    transform: &Homography,
+    response_transform: &Homography,
+    options: Options,
+    barcode_mode: BarcodeMode,
+) -> Recognition {
     read_page_with_mode(
         page,
         scan,
         transform,
+        response_transform,
         options,
         AlignmentMode::CornerRegistered,
+        barcode_mode,
     )
 }
 
@@ -226,8 +315,10 @@ fn read_page_with_mode(
     page: &Page,
     scan: &Gray,
     transform: &Homography,
+    response_transform: &Homography,
     options: Options,
     mode: AlignmentMode,
+    barcode_mode: BarcodeMode,
 ) -> Recognition {
     // Content alignment is weaker evidence than four corner marks: the offset
     // comes from printed brackets, which are unambiguous, but a slight rotation or
@@ -246,7 +337,7 @@ fn read_page_with_mode(
         .iter()
         .filter(|b| b.kind == BlockKind::Question)
         .collect();
-    let measured = measure_questions(scan, transform, &question_blocks, options.measure);
+    let measured = measure_questions(scan, response_transform, &question_blocks, options);
     let mut selections = Vec::new();
     for (block, cells) in question_blocks.iter().zip(&measured) {
         let mut s = selection(block, cells, options.decide);
@@ -295,9 +386,11 @@ fn read_page_with_mode(
         .blocks
         .iter()
         .find(|b| b.kind == BlockKind::Barcode)
-        .and_then(|block| barcode::decode_block(scan, transform, block.area).ok());
+        .and_then(|block| {
+            barcode::decode_block_with_mode(scan, transform, block.area, barcode_mode).ok()
+        });
 
-    let candidate_number = read_candidate_number(page, scan, transform, options);
+    let candidate_number = read_candidate_number(page, scan, response_transform, options);
 
     let review_count = selections.iter().filter(|s| s.needs_review).count()
         + multiple.iter().filter(|m| m.needs_review).count()
@@ -323,6 +416,7 @@ fn read_page_with_mode(
         multiple,
         review_count,
         transform: *transform,
+        response_transform: *response_transform,
     }
 }
 
@@ -368,14 +462,10 @@ fn read_candidate_number(
             .collect()
     };
     for (block, cells) in blocks.iter().zip(&measured) {
-        let decision = fill::decide(cells, options.decide);
-        let digit = decision
-            .best
-            .map(|i| block.cells[i].label.clone())
-            .unwrap_or_else(|| "-".to_owned());
-        value.push_str(&digit);
-        confidence = confidence.min(decision.confidence);
-        columns.push(selection(block, cells, options.decide));
+        let reading = selection(block, cells, options.decide);
+        value.push_str(reading.selected.as_deref().unwrap_or("-"));
+        confidence = confidence.min(reading.confidence);
+        columns.push(reading);
     }
 
     let needs_review = columns.iter().any(|c| c.needs_review);
@@ -482,8 +572,8 @@ fn measure_questions(
     scan: &Gray,
     transform: &Homography,
     blocks: &[&Block],
-    options: crate::fill::MeasureOptions,
-) -> Vec<Vec<crate::fill::CellMeasure>> {
+    options: Options,
+) -> Vec<Vec<CellMeasure>> {
     // Group by column: blocks whose first-row cell edges all sit within
     // `TOLERANCE` px of the group's representative form one group. Template
     // generators jitter edges by a pixel between rows, so exact signatures
@@ -512,28 +602,66 @@ fn measure_questions(
         }
     }
 
-    let mut measured: Vec<Option<Vec<crate::fill::CellMeasure>>> =
-        vec![None; blocks.len()];
+    let mut measured = vec![Vec::new(); blocks.len()];
     for members in &groups {
         let siblings: Vec<&Block> = members.iter().map(|&i| blocks[i]).collect();
         if siblings.len() >= 3 {
-            for (&index, cells) in members
-                .iter()
-                .zip(fill::measure_group(scan, transform, &siblings, options))
-            {
-                measured[index] = Some(cells);
+            for (&index, cells) in members.iter().zip(fill::measure_group(
+                scan,
+                transform,
+                &siblings,
+                options.measure,
+            )) {
+                measured[index] = cells;
             }
         } else {
-            for (&index, cells) in members.iter().zip(
-                siblings
-                    .iter()
-                    .map(|block| fill::measure_solo_block(scan, transform, block, options)),
-            ) {
-                measured[index] = Some(cells);
+            for (&index, block) in members.iter().zip(&siblings) {
+                measured[index] = fill::measure_solo_block(scan, transform, block, options.measure);
             }
         }
     }
-    measured.into_iter().map(|cells| cells.unwrap_or_default()).collect()
+
+    if blocks.len() >= 3 && groups.iter().all(|group| group.len() < 3) {
+        let ambiguous: Vec<_> = measured
+            .iter()
+            .enumerate()
+            .filter(|(_, cells)| {
+                fill::decide(cells, options.decide).reason == Some(ReviewReason::Multiple)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let reference = &blocks[0].cells;
+        let matching_glyphs = |block: &&Block| {
+            block.cells.len() == reference.len()
+                && block.cells.iter().zip(reference).all(|(a, b)| {
+                    a.label == b.label
+                        && (a.rect.width() - b.rect.width()).abs() <= TOLERANCE
+                        && (a.rect.height() - b.rect.height()).abs() <= TOLERANCE
+                })
+        };
+        if !ambiguous.is_empty() && blocks.iter().all(matching_glyphs) {
+            let retry = fill::measure_group(
+                scan,
+                transform,
+                blocks,
+                MeasureOptions {
+                    erode: options.measure.erode.saturating_add(2),
+                    ..options.measure
+                },
+            );
+            for index in ambiguous {
+                let decision = fill::decide(&retry[index], options.decide);
+                if !decision.needs_review
+                    && retry[index].iter().enumerate().all(|(i, cell)| {
+                        Some(i) == decision.best || cell.solid < options.decide.min_score
+                    })
+                {
+                    measured[index].clone_from(&retry[index]);
+                }
+            }
+        }
+    }
+    measured
 }
 
 /// Turns measured cells into a `Selection` for one question block.
