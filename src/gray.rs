@@ -81,24 +81,81 @@ impl Gray {
         self.pixels[y * self.width + x]
     }
 
+    /// Fast in-bounds bilinear sample (`f32`) from `f32` pixel coordinates
+    /// when the caller has already verified `0.5 <= px < width - 1.5` and `0.5 <= py < height - 1.5`.
+    #[inline(always)]
+    pub(crate) fn sample_in_bounds_f32_xy(&self, px_f: f32, py_f: f32) -> f32 {
+        let x = px_f - 0.5;
+        let y = py_f - 0.5;
+        let xi = x as i32;
+        let yi = y as i32;
+        let fx = x - xi as f32;
+        let fy = y - yi as f32;
+        let ux = xi as usize;
+        let uy = yi as usize;
+        let w = self.width;
+        let row0 = uy * w + ux;
+        // Single bounds check for all 4 bilinear neighbors.
+        let s = &self.pixels[row0..row0 + w + 2];
+        let p00 = f32::from(s[0]);
+        let p10 = f32::from(s[1]);
+        let p01 = f32::from(s[w]);
+        let p11 = f32::from(s[w + 1]);
+        let top = p00 + (p10 - p00) * fx;
+        let bottom = p01 + (p11 - p01) * fx;
+        top + (bottom - top) * fy
+    }
+
+    /// Fast in-bounds bilinear sample (`f32`) when the caller has already verified
+    /// `0.5 <= p.x < width - 1.5` and `0.5 <= p.y < height - 1.5`.
+    #[inline(always)]
+    pub(crate) fn sample_in_bounds_f32(&self, px_f: f64, py_f: f64) -> f32 {
+        self.sample_in_bounds_f32_xy(px_f as f32, py_f as f32)
+    }
+
     /// Bilinear sample at a template-space point, in 0..255. The half-pixel
     /// offset aligns the sample with the centre of the pixel grid.
+    #[inline]
     pub fn sample(&self, p: Point) -> f64 {
         let x = p.x - 0.5;
         let y = p.y - 0.5;
+        if x >= 0.0 && y >= 0.0 {
+            let ux = x as usize;
+            let uy = y as usize;
+            let w = self.width;
+            if ux + 1 < w && uy + 1 < self.height {
+                let fx = x - ux as f64;
+                let fy = y - uy as f64;
+                let row0 = uy * w + ux;
+                let row1 = row0 + w;
+                let px = &self.pixels;
+                let p00 = f64::from(px[row0]);
+                let p10 = f64::from(px[row0 + 1]);
+                let p01 = f64::from(px[row1]);
+                let p11 = f64::from(px[row1 + 1]);
+                let top = p00 + (p10 - p00) * fx;
+                let bottom = p01 + (p11 - p01) * fx;
+                return top + (bottom - top) * fy;
+            }
+        }
+        self.sample_clamped(x, y)
+    }
+
+    #[cold]
+    fn sample_clamped(&self, x: f64, y: f64) -> f64 {
         let x0 = x.floor();
         let y0 = y.floor();
         let fx = x - x0;
         let fy = y - y0;
-        let x0 = x0 as isize;
-        let y0 = y0 as isize;
-        let p00 = f64::from(self.get_signed(x0, y0));
-        let p10 = f64::from(self.get_signed(x0 + 1, y0));
-        let p01 = f64::from(self.get_signed(x0, y0 + 1));
-        let p11 = f64::from(self.get_signed(x0 + 1, y0 + 1));
-        let top = p00 * (1.0 - fx) + p10 * fx;
-        let bottom = p01 * (1.0 - fx) + p11 * fx;
-        top * (1.0 - fy) + bottom * fy
+        let x0i = x0 as isize;
+        let y0i = y0 as isize;
+        let p00 = f64::from(self.get_signed(x0i, y0i));
+        let p10 = f64::from(self.get_signed(x0i + 1, y0i));
+        let p01 = f64::from(self.get_signed(x0i, y0i + 1));
+        let p11 = f64::from(self.get_signed(x0i + 1, y0i + 1));
+        let top = p00 + (p10 - p00) * fx;
+        let bottom = p01 + (p11 - p01) * fx;
+        top + (bottom - top) * fy
     }
 
     /// Copies the rectangle out as a new raster. Used for the crop of a

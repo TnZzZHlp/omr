@@ -37,6 +37,12 @@ use crate::geometry::{Homography, Point, Rect};
 use crate::gray::Gray;
 use crate::template::{Block, BlockKind, Gray2, Page};
 use rayon::prelude::*;
+use std::cell::RefCell;
+
+thread_local! {
+    static CONTENT_INTEGRAL_SCRATCH: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static DARKNESS_COL_SCRATCH: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+}
 
 /// How the scan was aligned to the template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -164,119 +170,46 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
     // blurred map makes each grid point cost one lookup per cell instead of a
     // pass over the pixels.
     let (w, h) = (scan.width(), scan.height());
-    let mut all: Vec<u8> = scan.pixels().iter().step_by(7).copied().collect();
-    all.sort();
-    let paper = f64::from(all[all.len() * 9 / 10].max(1));
-    let ink_level = (paper - 45.0).max(1.0) as u8;
-
-    // Blur with sliding sums, binarizing on the fly: the vertical pass sums 9
-    // rows (replicated at the edges) of the thresholded scan into a u16 (max
-    // 9), the horizontal pass sums 5 of those into a u16 (max 45). No divisions
-    // and no intermediate byte image: the integral image carries raw sums and
-    // the score divides once per rect. The vertical pass walks columns in
-    // stripes of 64 so the working set stays inside L1.
     let pixels = scan.pixels();
-    let binarize = |index: usize| -> u16 { u16::from(pixels[index] < ink_level) };
-    let mut vblur = vec![0u16; w * h];
-    // Row bands with one running window per column: the window at a band's
-    // first row is summed once, then slides down the band, so each pass
-    // touches every pixel of the scan about three times in row order and the
-    // bands run on separate threads.
-    vblur
-        .par_chunks_mut(w * 64)
-        .enumerate()
-        .for_each(|(band, rows)| {
-            let y0 = band * 64;
-            let mut acc = vec![0u16; w];
-            let lo = y0.saturating_sub(4);
-            let hi = (y0 + 4).min(h - 1);
-            for (x, slot) in acc.iter_mut().enumerate() {
-                let mut sum = 0u16;
-                for yy in lo..=hi {
-                    sum += binarize(yy * w + x);
-                }
-                *slot = sum;
-            }
-            for (local, row) in rows.chunks_mut(w).enumerate() {
-                let y = y0 + local;
-                for (slot, value) in row.iter_mut().zip(acc.iter()) {
-                    *slot = *value;
-                }
-                let add = y + 5;
-                if add < h {
-                    let row_add = add * w;
-                    for (value, slot) in pixels[row_add..row_add + w].iter().zip(acc.iter_mut()) {
-                        *slot += u16::from(*value < ink_level);
-                    }
-                }
-                if y >= 4 {
-                    let row_sub = (y - 4) * w;
-                    for (value, slot) in pixels[row_sub..row_sub + w].iter().zip(acc.iter_mut()) {
-                        *slot -= u16::from(*value < ink_level);
-                    }
-                }
-            }
-        });
-    let mut blur = vec![0u16; w * h];
-    blur.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        let src = y * w;
-        let mut acc = 0u16;
-        for dx in 0..2 {
-            acc += vblur[src + dx];
-        }
-        for (x, slot) in row.iter_mut().enumerate() {
-            let add = (x + 2).min(w - 1);
-            acc += vblur[src + add];
-            if x >= 3 {
-                acc -= vblur[src + x - 3];
-            }
-            *slot = acc;
-        }
-    });
-    // integral[i * (w + 1) + j] = sum of blur over rows 0..i, columns 0..j.
-    // Two passes: row sums in parallel (independent), then the serial column
-    // prefix over h rows — each step is one u32 add per cell over a contiguous
-    // (w+1)-stride.
-    let mut integral = vec![0u32; (w + 1) * (h + 1)];
-    integral
-        .par_chunks_mut(w + 1)
-        .enumerate()
-        .for_each(|(y, row)| {
-            if y == 0 {
-                return;
-            }
-            let src = (y - 1) * w;
-            let mut row_sum = 0u32;
-            for (x, slot) in row[1..].iter_mut().enumerate() {
-                row_sum += u32::from(blur[src + x]);
-                *slot = row_sum;
-            }
-        });
-    for y in 1..h {
-        let stride = w + 1;
-        let (prev_row, cur_row) = integral[y * stride..].split_at_mut(stride);
-        for (dst, src) in cur_row.iter_mut().zip(&prev_row[..stride]) {
-            *dst += *src;
+    // 4-way unrolled histogram to break store-forwarding latency on repeated
+    // paper-white bytes.
+    let mut h0 = [0u32; 256];
+    let mut h1 = [0u32; 256];
+    let mut h2 = [0u32; 256];
+    let mut h3 = [0u32; 256];
+    let mut sample_count = 0usize;
+    let mut idx = 0usize;
+    let len = pixels.len();
+    while idx + 21 < len {
+        h0[usize::from(pixels[idx])] += 1;
+        h1[usize::from(pixels[idx + 7])] += 1;
+        h2[usize::from(pixels[idx + 14])] += 1;
+        h3[usize::from(pixels[idx + 21])] += 1;
+        idx += 28;
+        sample_count += 4;
+    }
+    while idx < len {
+        h0[usize::from(pixels[idx])] += 1;
+        idx += 7;
+        sample_count += 1;
+    }
+    let target_rank = sample_count * 9 / 10;
+    let mut acc_rank = 0usize;
+    let mut paper_u8 = 1u8;
+    for val in 0..256 {
+        acc_rank += (h0[val] + h1[val] + h2[val] + h3[val]) as usize;
+        if acc_rank > target_rank {
+            paper_u8 = (val as u8).max(1);
+            break;
         }
     }
-    let rect_sum = |x0: i32, y0: i32, x1: i32, y1: i32| -> u32 {
-        // The score path only calls this with rects proven to lie inside the
-        // scan, so no clamping: four loads and three adds per rect.
-        debug_assert!(x0 >= 0 && y0 >= 0 && x1 <= w as i32 && y1 <= h as i32);
-        let (xa, ya) = (x0 as usize, y0 as usize);
-        let (xb, yb) = (x1 as usize, y1 as usize);
-        integral[yb * (w + 1) + xb] + integral[ya * (w + 1) + xa]
-            - integral[ya * (w + 1) + xb]
-            - integral[yb * (w + 1) + xa]
-    };
+    let ink_level = (f64::from(paper_u8) - 45.0).max(1.0) as u8;
 
-    // Cell rects relative to each block area, so a grid point only adds an
-    // offset to the area origin. The area is extended to the right by one cell
-    // pitch: the bracket that a one-pitch x alias would leave uncovered then
-    // falls into the extension and counts as gap ink, which is exactly the
-    // penalty the periodic bracket pattern cannot provide on its own. The
-    // extension stops at the next block so multi-column layouts keep the
-    // inter-column gap as expected blank paper.
+    // Two-stage content alignment:
+    // 1. Build a 2x-downsampled binarized+blurred integral image (4x fewer pixels,
+    //    L3-resident) for the wide +/-600 coarse search at step 8.
+    // 2. Build the exact 1x 9x5 blurred integral ONLY over the tight ROI around
+    //    the top coarse candidates for the exact 17x17 fine search.
     let mut layout: Vec<(Rect, Vec<Rect>)> = blocks
         .iter()
         .map(|b| {
@@ -306,9 +239,6 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
         layout[i].0 = Rect::new(area.x0, area.y0, area.x1 + ext, area.y1);
     }
 
-    // Precompute the scoring layout in integers: the closure runs tens of
-    // thousands of times, so the per-point work is four loads per rect plus
-    // nothing else. Areas are constants, not per-point multiplications.
     struct ScoreBlock {
         area: [i32; 4],
         cells: Vec<[i32; 4]>,
@@ -333,117 +263,462 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
         })
         .collect();
     let total_cell_area: f64 = score_blocks.iter().map(|b| b.cell_area).sum();
-    let score_at = |dx: i32, dy: i32| -> Option<f64> {
-        let (mut cell_sum, mut cell_area, mut gap_sum, mut gap_area, mut visible) =
-            (0u64, 0.0f64, 0u64, 0.0f64, 0.0f64);
-        for block in &score_blocks {
-            let (ax, ay) = (block.area[0] + dx, block.area[1] + dy);
-            let (ax1, ay1) = (block.area[2] + dx, block.area[3] + dy);
-            if ax < 0 || ay < 0 || ax1 > w as i32 || ay1 > h as i32 {
-                // The scan may be cropped inside the template page, so blocks
-                // falling off its edge are skipped rather than rejected.
-                continue;
-            }
-            visible += block.cell_area;
-            let area_sum = u64::from(rect_sum(ax, ay, ax1, ay1));
-            let mut cells = 0u64;
-            for cell in &block.cells {
-                // Cells are relative to the block area, whose origin already
-                // carries the offset.
-                cells += u64::from(rect_sum(
-                    ax + cell[0],
-                    ay + cell[1],
-                    ax + cell[2],
-                    ay + cell[3],
-                ));
-            }
-            cell_sum += cells;
-            gap_sum += area_sum - cells;
-            cell_area += block.cell_area;
-            gap_area += block.area_area - block.cell_area;
-        }
-        if cell_area < 400.0 || gap_area < 400.0 {
-            return None;
-        }
-        // A tiny visible fraction makes the score incomparable with full-page
-        // offsets, so far-off candidates cannot win by scoring a convenient
-        // subset of blocks.
-        if visible < 0.6 * total_cell_area {
-            return None;
-        }
-        // ink = 2 * blur - 1 inside cells and gaps, so the difference of the
-        // two means is twice the difference of the blur means; blur stores the
-        // raw sum over 45 taps, so the means divide by 45 once here.
-        Some(2.0 * (cell_sum as f64 / cell_area - gap_sum as f64 / gap_area) / 45.0)
-    };
+    let min_visible = 0.6 * total_cell_area;
 
     let span = 600i32;
     let coarse = 8i32;
-    let rows: Vec<i32> = (-span..=span).step_by(coarse as usize).collect();
-    let best: Option<(f64, i32, i32)> = rows
-        .par_iter()
-        .map(|&dy| {
+
+    CONTENT_INTEGRAL_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+
+        // --- Stage 1: 2x-downsampled integral (5x3 blur == 10x6 at 1x) ---
+        let w2 = w / 2;
+        let h2 = h / 2;
+        let stride2 = w2 + 1;
+        let needed2 = stride2 * (h2 + 1);
+        if scratch.len() < needed2 {
+            scratch.resize(needed2, 0);
+        } else {
+            scratch[..stride2].fill(0);
+        }
+        let int2 = &mut scratch[..needed2];
+
+        const BAND2: usize = 32;
+        int2[stride2..]
+            .par_chunks_mut(stride2 * BAND2)
+            .enumerate()
+            .for_each(|(band, band_rows)| {
+                let y0 = band * BAND2;
+                let mut v_acc = vec![0u8; w2];
+                let lo = y0.saturating_sub(2);
+                let hi = (y0 + 2).min(h2 - 1);
+                for yy in lo..=hi {
+                    let r0 = &pixels[(yy * 2) * w..(yy * 2) * w + w2 * 2];
+                    for (slot, pair) in v_acc.iter_mut().zip(r0.chunks_exact(2)) {
+                        *slot += u8::from(pair[0] < ink_level) + u8::from(pair[1] < ink_level);
+                    }
+                }
+                for (local, out_row) in band_rows.chunks_mut(stride2).enumerate() {
+                    let y = y0 + local;
+                    out_row[0] = 0;
+                    // Horizontal 3-tap sliding sum + prefix sum.
+                    let mut row_sum = 0u32;
+                    if w2 >= 3 {
+                        let mut h_acc =
+                            u32::from(v_acc[0]) + u32::from(v_acc[0]) + u32::from(v_acc[1]);
+                        row_sum += h_acc;
+                        out_row[1] = row_sum;
+                        for x in 1..w2 - 1 {
+                            h_acc = u32::from(v_acc[x - 1])
+                                + u32::from(v_acc[x])
+                                + u32::from(v_acc[x + 1]);
+                            row_sum += h_acc;
+                            out_row[x + 1] = row_sum;
+                        }
+                        h_acc = u32::from(v_acc[w2 - 2])
+                            + u32::from(v_acc[w2 - 1])
+                            + u32::from(v_acc[w2 - 1]);
+                        row_sum += h_acc;
+                        out_row[w2] = row_sum;
+                    } else {
+                        for x in 0..w2 {
+                            row_sum += u32::from(v_acc[x]) * 3;
+                            out_row[x + 1] = row_sum;
+                        }
+                    }
+
+                    let add = y + 3;
+                    if add < h2 && y >= 2 {
+                        let a0 = &pixels[(add * 2) * w..(add * 2) * w + w2 * 2];
+                        let s0 = &pixels[((y - 2) * 2) * w..((y - 2) * 2) * w + w2 * 2];
+                        for ((slot, ap), sp) in v_acc
+                            .iter_mut()
+                            .zip(a0.chunks_exact(2))
+                            .zip(s0.chunks_exact(2))
+                        {
+                            let add_v = u8::from(ap[0] < ink_level) + u8::from(ap[1] < ink_level);
+                            let sub_v = u8::from(sp[0] < ink_level) + u8::from(sp[1] < ink_level);
+                            *slot = *slot + add_v - sub_v;
+                        }
+                    } else {
+                        if add < h2 {
+                            let a0 = &pixels[(add * 2) * w..(add * 2) * w + w2 * 2];
+                            for (slot, ap) in v_acc.iter_mut().zip(a0.chunks_exact(2)) {
+                                *slot +=
+                                    u8::from(ap[0] < ink_level) + u8::from(ap[1] < ink_level);
+                            }
+                        }
+                        if y >= 2 {
+                            let s0 = &pixels[((y - 2) * 2) * w..((y - 2) * 2) * w + w2 * 2];
+                            for (slot, sp) in v_acc.iter_mut().zip(s0.chunks_exact(2)) {
+                                *slot -=
+                                    u8::from(sp[0] < ink_level) + u8::from(sp[1] < ink_level);
+                            }
+                        }
+                    }
+                }
+            });
+
+        for y in 1..h2 {
+            let (prev_row, cur_row) = int2[y * stride2..].split_at_mut(stride2);
+            for (dst, &src) in cur_row[..stride2].iter_mut().zip(&prev_row[..stride2]) {
+                *dst += src;
+            }
+        }
+
+        let rows: Vec<i32> = (-span..=span).step_by(coarse as usize).collect();
+        let w2_i32 = w2 as i32;
+        let h2_i32 = h2 as i32;
+        let mut top_coarse: Vec<(f64, i32, i32)> = rows
+            .par_iter()
+            .filter_map(|&dy| {
+                let dy2 = dy >> 1;
+                struct RowBlock2 {
+                    ax0: i32,
+                    ax1: i32,
+                    area_ya: usize,
+                    area_yb: usize,
+                    area_area: f64,
+                    cell_area: f64,
+                    cells_start: usize,
+                    cells_end: usize,
+                }
+                struct RowCell2 {
+                    cx0: i32,
+                    cx1: i32,
+                    ya: usize,
+                    yb: usize,
+                }
+                let mut rblocks: Vec<RowBlock2> = Vec::with_capacity(score_blocks.len());
+                let mut rcells: Vec<RowCell2> = Vec::new();
+                let mut y_vis = 0.0f64;
+                for b in &score_blocks {
+                    let ay = (b.area[1] >> 1) + dy2;
+                    let ay1 = (b.area[3] >> 1) + dy2;
+                    if ay >= 0 && ay1 <= h2_i32 {
+                        let cells_start = rcells.len();
+                        for c in &b.cells {
+                            let cya = ((b.area[1] + c[1]) >> 1) + dy2;
+                            let cyb = ((b.area[1] + c[3]) >> 1) + dy2;
+                            rcells.push(RowCell2 {
+                                cx0: (b.area[0] + c[0]) >> 1,
+                                cx1: (b.area[0] + c[2]) >> 1,
+                                ya: cya.clamp(0, h2_i32) as usize * stride2,
+                                yb: cyb.clamp(0, h2_i32) as usize * stride2,
+                            });
+                        }
+                        let cells_end = rcells.len();
+                        rblocks.push(RowBlock2 {
+                            ax0: b.area[0] >> 1,
+                            ax1: b.area[2] >> 1,
+                            area_ya: ay as usize * stride2,
+                            area_yb: ay1 as usize * stride2,
+                            area_area: b.area_area,
+                            cell_area: b.cell_area,
+                            cells_start,
+                            cells_end,
+                        });
+                        y_vis += b.cell_area;
+                    }
+                }
+                if y_vis < min_visible {
+                    return None;
+                }
+                let mut all_in_x0 = i32::MIN;
+                let mut all_in_x1 = i32::MAX;
+                let mut full_cell_area = 0.0f64;
+                let mut full_gap_area = 0.0f64;
+                for rb in &rblocks {
+                    all_in_x0 = all_in_x0.max(-rb.ax0);
+                    all_in_x1 = all_in_x1.min(w2_i32 - rb.ax1);
+                    full_cell_area += rb.cell_area;
+                    full_gap_area += rb.area_area - rb.cell_area;
+                }
+                let full_ok = full_cell_area >= 400.0 && full_gap_area >= 400.0;
+                let inv_full_cell = if full_ok { 1.0 / full_cell_area } else { 0.0 };
+                let inv_full_gap = if full_ok { 1.0 / full_gap_area } else { 0.0 };
+
+                let mut best: Option<(f64, i32, i32)> = None;
+                for dx in (-span..=span).step_by(coarse as usize) {
+                    let dx2 = dx >> 1;
+                    if full_ok && dx2 >= all_in_x0 && dx2 <= all_in_x1 {
+                        let mut cell_sum = 0u32;
+                        let mut area_sum = 0u32;
+                        for rb in &rblocks {
+                            let xa = (rb.ax0 + dx2) as usize;
+                            let xb = (rb.ax1 + dx2) as usize;
+                            area_sum += int2[rb.area_yb + xb] + int2[rb.area_ya + xa]
+                                - int2[rb.area_ya + xb]
+                                - int2[rb.area_yb + xa];
+                        }
+                        for rc in &rcells {
+                            let cxa = (rc.cx0 + dx2) as usize;
+                            let cxb = (rc.cx1 + dx2) as usize;
+                            cell_sum += int2[rc.yb + cxb] + int2[rc.ya + cxa]
+                                - int2[rc.ya + cxb]
+                                - int2[rc.yb + cxa];
+                        }
+                        let gap_sum = area_sum.saturating_sub(cell_sum);
+                        let s =
+                            f64::from(cell_sum) * inv_full_cell - f64::from(gap_sum) * inv_full_gap;
+                        if best.as_ref().map_or(true, |b| s > b.0) {
+                            best = Some((s, dx, dy));
+                        }
+                        continue;
+                    }
+                    let (mut cell_sum, mut cell_area, mut gap_sum, mut gap_area, mut visible) =
+                        (0u32, 0.0f64, 0u32, 0.0f64, 0.0f64);
+                    for rb in &rblocks {
+                        let ax = rb.ax0 + dx2;
+                        let ax1 = rb.ax1 + dx2;
+                        if ax < 0 || ax1 > w2_i32 {
+                            continue;
+                        }
+                        visible += rb.cell_area;
+                        let xa = ax as usize;
+                        let xb = ax1 as usize;
+                        let area_sum = int2[rb.area_yb + xb] + int2[rb.area_ya + xa]
+                            - int2[rb.area_ya + xb]
+                            - int2[rb.area_yb + xa];
+                        let mut cells = 0u32;
+                        for rc in &rcells[rb.cells_start..rb.cells_end] {
+                            let cxa = (rc.cx0 + dx2).clamp(0, w2_i32) as usize;
+                            let cxb = (rc.cx1 + dx2).clamp(0, w2_i32) as usize;
+                            cells += int2[rc.yb + cxb] + int2[rc.ya + cxa]
+                                - int2[rc.ya + cxb]
+                                - int2[rc.yb + cxa];
+                        }
+                        cell_sum += cells;
+                        gap_sum += area_sum.saturating_sub(cells);
+                        cell_area += rb.cell_area;
+                        gap_area += rb.area_area - rb.cell_area;
+                    }
+                    if cell_area >= 400.0 && gap_area >= 400.0 && visible >= min_visible {
+                        let s = f64::from(cell_sum) / cell_area - f64::from(gap_sum) / gap_area;
+                        if best.as_ref().map_or(true, |b| s > b.0) {
+                            best = Some((s, dx, dy));
+                        }
+                    }
+                }
+                best
+            })
+            .collect();
+
+        if top_coarse.is_empty() {
+            return Err(Error::Registration(
+                "no printed content found to align on".into(),
+            ));
+        }
+        top_coarse.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| (a.2, a.1).cmp(&(b.2, b.1))));
+        top_coarse.truncate(3);
+
+        // --- Stage 2: Exact 1x 9x5 blur + integral over tight ROI around top coarse hit ---
+        let mut bx0 = i32::MAX;
+        let mut by0 = i32::MAX;
+        let mut bx1 = i32::MIN;
+        let mut by1 = i32::MIN;
+        for b in &score_blocks {
+            bx0 = bx0.min(b.area[0]);
+            by0 = by0.min(b.area[1]);
+            bx1 = bx1.max(b.area[2]);
+            by1 = by1.max(b.area[3]);
+        }
+
+        let eval_fine_around = |scratch: &mut Vec<u32>, cx: i32, cy: i32| -> Option<(f64, i32, i32)> {
+            let rx0 = (bx0 + cx - coarse).max(0) as usize;
+            let ry0 = (by0 + cy - coarse).max(0) as usize;
+            let rx1 = (bx1 + cx + coarse).min(w as i32) as usize;
+            let ry1 = (by1 + cy + coarse).min(h as i32) as usize;
+            let rw = rx1.saturating_sub(rx0);
+            let rh = ry1.saturating_sub(ry0);
+            if rw == 0 || rh == 0 {
+                return None;
+            }
+            let rstride = rw + 1;
+            let rneeded = rstride * (rh + 1);
+            if scratch.len() < rneeded {
+                scratch.resize(rneeded, 0);
+            } else {
+                scratch[..rstride].fill(0);
+            }
+            let rint = &mut scratch[..rneeded];
+
+            let vx0 = rx0.saturating_sub(3);
+            let vx1 = (rx1 + 2).min(w);
+            let vw = vx1 - vx0;
+
+            const RBAND: usize = 64;
+            rint[rstride..]
+                .par_chunks_mut(rstride * RBAND)
+                .enumerate()
+                .for_each(|(band, band_rows)| {
+                    let y_start = ry0 + band * RBAND;
+                    let mut v_acc = vec![0u8; vw];
+                    let lo = y_start.saturating_sub(4);
+                    let hi = (y_start + 4).min(h - 1);
+                    for yy in lo..=hi {
+                        let src_row = &pixels[yy * w + vx0..yy * w + vx1];
+                        for (slot, &px) in v_acc.iter_mut().zip(src_row) {
+                            *slot += u8::from(px < ink_level);
+                        }
+                    }
+                    // Safe interior range of lx where [gx - 2 ..= gx + 2] lies inside [vx0 .. vx1).
+                    let interior_lo = (vx0 + 2).saturating_sub(rx0).min(rw);
+                    let interior_hi = vx1.saturating_sub(2).saturating_sub(rx0).min(rw);
+                    for (local, out_row) in band_rows.chunks_mut(rstride).enumerate() {
+                        let y = y_start + local;
+                        out_row[0] = 0;
+                        let mut row_sum = 0u32;
+                        for lx in 0..interior_lo {
+                            let gx = rx0 + lx;
+                            let mut h_acc = 0u32;
+                            for dx in -2isize..=2 {
+                                let sx = (gx as isize + dx).clamp(0, w as isize - 1) as usize;
+                                h_acc += u32::from(v_acc[sx - vx0]);
+                            }
+                            row_sum += h_acc;
+                            out_row[lx + 1] = row_sum;
+                        }
+                        if interior_hi > interior_lo {
+                            let base = rx0 + interior_lo - vx0;
+                            let mut h_acc = u32::from(v_acc[base - 2])
+                                + u32::from(v_acc[base - 1])
+                                + u32::from(v_acc[base])
+                                + u32::from(v_acc[base + 1])
+                                + u32::from(v_acc[base + 2]);
+                            row_sum += h_acc;
+                            out_row[interior_lo + 1] = row_sum;
+                            for lx in (interior_lo + 1)..interior_hi {
+                                let p = rx0 + lx - vx0;
+                                h_acc = h_acc + u32::from(v_acc[p + 2]) - u32::from(v_acc[p - 3]);
+                                row_sum += h_acc;
+                                out_row[lx + 1] = row_sum;
+                            }
+                        }
+                        for lx in interior_hi.max(interior_lo)..rw {
+                            let gx = rx0 + lx;
+                            let mut h_acc = 0u32;
+                            for dx in -2isize..=2 {
+                                let sx = (gx as isize + dx).clamp(0, w as isize - 1) as usize;
+                                h_acc += u32::from(v_acc[sx - vx0]);
+                            }
+                            row_sum += h_acc;
+                            out_row[lx + 1] = row_sum;
+                        }
+                        let add = y + 5;
+                        if add < h && y >= 4 {
+                            let row_add = &pixels[add * w + vx0..add * w + vx1];
+                            let row_sub = &pixels[(y - 4) * w + vx0..(y - 4) * w + vx1];
+                            for ((slot, &a), &s) in v_acc.iter_mut().zip(row_add).zip(row_sub) {
+                                *slot = *slot + u8::from(a < ink_level) - u8::from(s < ink_level);
+                            }
+                        } else {
+                            if add < h {
+                                let row_add = &pixels[add * w + vx0..add * w + vx1];
+                                for (slot, &px) in v_acc.iter_mut().zip(row_add) {
+                                    *slot += u8::from(px < ink_level);
+                                }
+                            }
+                            if y >= 4 {
+                                let row_sub = &pixels[(y - 4) * w + vx0..(y - 4) * w + vx1];
+                                for (slot, &px) in v_acc.iter_mut().zip(row_sub) {
+                                    *slot -= u8::from(px < ink_level);
+                                }
+                            }
+                        }
+                    }
+                });
+
+            for y in 1..rh {
+                let (prev_row, cur_row) = rint[y * rstride..].split_at_mut(rstride);
+                for (dst, &src) in cur_row[..rstride].iter_mut().zip(&prev_row[..rstride]) {
+                    *dst += src;
+                }
+            }
+
+            let rect_sum_roi = |x0: i32, y0: i32, x1: i32, y1: i32| -> u32 {
+                let xa = (x0 as usize) - rx0;
+                let ya = (y0 as usize) - ry0;
+                let xb = (x1 as usize) - rx0;
+                let yb = (y1 as usize) - ry0;
+                rint[yb * rstride + xb] + rint[ya * rstride + xa]
+                    - rint[ya * rstride + xb]
+                    - rint[yb * rstride + xa]
+            };
+
             let mut best: Option<(f64, i32, i32)> = None;
-            for dx in (-span..=span).step_by(coarse as usize) {
-                if let Some(s) = score_at(dx, dy) {
-                    if best.as_ref().map_or(true, |b| s > b.0) {
-                        best = Some((s, dx, dy));
+            for dy in (cy - coarse)..=(cy + coarse) {
+                for dx in (cx - coarse)..=(cx + coarse) {
+                    let (mut cell_sum, mut cell_area, mut gap_sum, mut gap_area, mut visible) =
+                        (0u64, 0.0f64, 0u64, 0.0f64, 0.0f64);
+                    for block in &score_blocks {
+                        let (ax, ay) = (block.area[0] + dx, block.area[1] + dy);
+                        let (ax1, ay1) = (block.area[2] + dx, block.area[3] + dy);
+                        if ax < 0 || ay < 0 || ax1 > w as i32 || ay1 > h as i32 {
+                            continue;
+                        }
+                        visible += block.cell_area;
+                        let area_sum = u64::from(rect_sum_roi(ax, ay, ax1, ay1));
+                        let mut cells = 0u64;
+                        for cell in &block.cells {
+                            cells += u64::from(rect_sum_roi(
+                                ax + cell[0],
+                                ay + cell[1],
+                                ax + cell[2],
+                                ay + cell[3],
+                            ));
+                        }
+                        cell_sum += cells;
+                        gap_sum += area_sum - cells;
+                        cell_area += block.cell_area;
+                        gap_area += block.area_area - block.cell_area;
+                    }
+                    if cell_area >= 400.0 && gap_area >= 400.0 && visible >= min_visible {
+                        let s = 2.0 * (cell_sum as f64 / cell_area - gap_sum as f64 / gap_area) / 45.0;
+                        if best.map_or(true, |b| s > b.0) {
+                            best = Some((s, dx, dy));
+                        }
                     }
                 }
             }
             best
-        })
-        .reduce(
-            || None,
-            |a, b| match (a, b) {
-                (Some(a), Some(b)) => {
-                    Some(if b.0 > a.0 || (b.0 == a.0 && (b.2, b.1) < (a.2, a.1)) {
-                        b
-                    } else {
-                        a
-                    })
-                }
-                (a, b) => a.or(b),
-            },
-        );
-    let Some((_, cx, cy)) = best else {
-        return Err(Error::Registration(
-            "no printed content found to align on".into(),
-        ));
-    };
+        };
 
-    let mut best: Option<(f64, i32, i32)> = None;
-    for dy in (cy - coarse)..=(cy + coarse) {
-        for dx in (cx - coarse)..=(cx + coarse) {
-            if let Some(s) = score_at(dx, dy) {
-                if best.map_or(true, |b| s > b.0) {
-                    best = Some((s, dx, dy));
+        let mut best: Option<(f64, i32, i32)> = None;
+        for &(_, cx, cy) in &top_coarse {
+            if let Some(cand) = eval_fine_around(&mut scratch, cx, cy) {
+                if best.map_or(true, |b| cand.0 > b.0) {
+                    best = Some(cand);
+                }
+                // Once the top coarse peak produces a strong match, skip secondary peaks.
+                if cand.0 >= 0.25 {
+                    break;
                 }
             }
         }
-    }
-    let Some((score, ox, oy)) = best else {
-        return Err(Error::Registration(
-            "no printed content found to align on".into(),
-        ));
-    };
-    if score < 0.15 {
-        return Err(Error::Registration(
-            "the printed content does not match this template".into(),
-        ));
-    }
-    let (offset_x, offset_y) = (ox as f64, oy as f64);
+        let Some((score, ox, oy)) = best else {
+            return Err(Error::Registration(
+                "no printed content found to align on".into(),
+            ));
+        };
+        if score < 0.15 {
+            return Err(Error::Registration(
+                "the printed content does not match this template".into(),
+            ));
+        }
+        let (offset_x, offset_y) = (ox as f64, oy as f64);
 
-    Ok(Registration {
-        transform: Homography::scale_translate(1.0, 1.0, offset_x, offset_y),
-        mode: AlignmentMode::ContentAligned,
-        template_points: Vec::new(),
-        image_points: Vec::new(),
-        residuals: Vec::new(),
-        max_residual: offset_x.hypot(offset_y),
-        rotation_deg: 0.0,
-        scale_x: 1.0,
-        scale_y: 1.0,
+        Ok(Registration {
+            transform: Homography::scale_translate(1.0, 1.0, offset_x, offset_y),
+            mode: AlignmentMode::ContentAligned,
+            template_points: Vec::new(),
+            image_points: Vec::new(),
+            residuals: Vec::new(),
+            max_residual: offset_x.hypot(offset_y),
+            rotation_deg: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+        })
     })
 }
 
@@ -460,6 +735,46 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
 /// reading.
 pub fn register(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Registration> {
     let upright = register_upright(page, scan, options);
+    let mut cached_normal_score: Option<f64> = None;
+    if let Ok(ref normal) = upright {
+        // When a page declares no cells at all (e.g. an empty reverse side),
+        // both orientation layout scores are identically 0.0, so inverted
+        // registration can never beat normal + 2.0.
+        if !page.blocks.iter().any(|b| !b.cells.is_empty()) {
+            return upright;
+        }
+        let w = scan.width() as f64;
+        let h = scan.height() as f64;
+        let m = normal.transform.coefficients();
+        let flipped = Homography::from_coefficients([
+            w * m[6] - m[0],
+            w * m[7] - m[1],
+            w * m[8] - m[2],
+            h * m[6] - m[3],
+            h * m[7] - m[4],
+            h * m[8] - m[5],
+            m[6],
+            m[7],
+            m[8],
+        ]);
+        // Fast sparse orientation probe first (~15 µs): if clearly upright,
+        // skip both full layout_score and the 180-degree copy/re-registration.
+        let fast_normal = crate::layout::fast_layout_probe(page, scan, &normal.transform);
+        if fast_normal > 12.0 {
+            let fast_flipped = crate::layout::fast_layout_probe(page, scan, &flipped);
+            if fast_normal > fast_flipped + 8.0 {
+                return upright;
+            }
+        }
+        let normal_score = crate::orientation::layout_score(page, scan, &normal.transform);
+        cached_normal_score = Some(normal_score);
+        if normal_score > 10.0 {
+            let flipped_score = crate::orientation::layout_score(page, scan, &flipped);
+            if normal_score > flipped_score + 5.0 {
+                return upright;
+            }
+        }
+    }
     let rotated = Gray::new(
         scan.width(),
         scan.height(),
@@ -468,7 +783,8 @@ pub fn register(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Regi
     let inverted = register_upright(page, &rotated, options);
     match (upright, inverted) {
         (Ok(normal), Ok(mut upside_down)) => {
-            let normal_score = crate::orientation::layout_score(page, scan, &normal.transform);
+            let normal_score = cached_normal_score
+                .unwrap_or_else(|| crate::orientation::layout_score(page, scan, &normal.transform));
             let inverted_score =
                 crate::orientation::layout_score(page, &rotated, &upside_down.transform);
             if inverted_score > normal_score + 2.0 {
@@ -608,12 +924,13 @@ fn locate_all(
     options: DetectOptions,
 ) -> Vec<Option<Point>> {
     let scale = coarse_scale(guess);
-    let mut search = DarknessSearch::new();
-    let mut found = Vec::with_capacity(corners.len());
-    for corner in corners {
-        found.push(locate_one(scan, corner, guess, scale, options, &mut search));
-    }
-    found
+    corners
+        .par_iter()
+        .map(|corner| {
+            let mut search = DarknessSearch::new();
+            locate_one(scan, corner, guess, scale, options, &mut search)
+        })
+        .collect()
 }
 
 /// Locates one mark by escalating the search radius.
@@ -630,14 +947,17 @@ fn locate_one(
     let window = corner.window_at(guess);
     let mut last_span: Option<isize> = None;
     let first = corner.initial_radius();
+    // When `window` is None, `locate_mark` rejects any darkness hit further than
+    // `tolerance = (size * 1.5).max(20.0)` from `expected`. Since `first >= 3.0`,
+    // the first sweep already covers `3 * size > tolerance`; escalating to 6/12/24
+    // only adds points outside tolerance, so only the stamp correlation needs to
+    // escalate.
+    let mut darkness_done = false;
     for radius in [first, first.max(6.0), first.max(12.0), 24.0] {
         let attempt = DetectOptions {
             search_radius: radius,
             ..options
         };
-        // The stamp search spans a window clamped at 40 px, so once the
-        // escalation widens past that, repeating it would find exactly what the
-        // previous attempt found; only the darkness window grows.
         let span = stamp_span(size, &attempt);
         let attempt_patch = if last_span == Some(span) {
             None
@@ -645,6 +965,21 @@ fn locate_one(
             corner.patch
         };
         last_span = Some(span);
+        let skip_darkness = window.is_none() && darkness_done;
+        darkness_done = true;
+        if skip_darkness {
+            if let Some(patch) = attempt_patch {
+                if let Some(hit) = locate_by_patch(scan, expected, size, patch, attempt) {
+                    let tolerance = (size.max(4.0) * 1.5).max(20.0);
+                    if hit.distance(expected) <= tolerance * 2.0
+                        && has_paper_border(scan, hit, size.max(4.0), attempt.min_mark_darkness)
+                    {
+                        return Some(hit);
+                    }
+                }
+            }
+            continue;
+        }
         if let Some(point) =
             locate_mark(scan, expected, size, attempt_patch, window, attempt, search)
         {
@@ -901,37 +1236,36 @@ fn refine_from(
     first: &[Option<Point>],
     options: DetectOptions,
 ) -> Vec<Option<Point>> {
-    let mut search = DarknessSearch::new();
-    let mut refined: Vec<Option<Point>> = Vec::with_capacity(corners.len());
     let three_marks = coherent.image_points.len() == 3;
-    for (index, corner) in corners.iter().enumerate() {
-        let predicted = coherent.transform.apply(corner.point);
-        let size = corner.size * coherent.scale;
-        if three_marks && first[index].is_some() {
-            if let Some(center) = corner
-                .patch
-                .and_then(|patch| refine_by_stamp(scan, predicted, size, patch, options))
-            {
-                refined.push(Some(center));
-                continue;
+    corners
+        .par_iter()
+        .enumerate()
+        .map(|(index, corner)| {
+            let mut search = DarknessSearch::new();
+            let predicted = coherent.transform.apply(corner.point);
+            let size = corner.size * coherent.scale;
+            if three_marks && first[index].is_some() {
+                if let Some(center) = corner
+                    .patch
+                    .and_then(|patch| refine_by_stamp(scan, predicted, size, patch, options))
+                {
+                    return Some(center);
+                }
             }
-        }
-        let allowed = (size * 1.5).max(20.0);
-        let hit = locate_mark(
-            scan,
-            predicted,
-            size,
-            corner.patch,
-            corner.window_at(&coherent.transform),
-            options,
-            &mut search,
-        )
-        .filter(|p| p.distance(predicted) <= allowed);
-        // The predicted position is the better estimate whenever the mark is
-        // there: pass 1 searched a wide window around the raw template position.
-        refined.push(hit.or(first[index]));
-    }
-    refined
+            let allowed = (size * 1.5).max(20.0);
+            let hit = locate_mark(
+                scan,
+                predicted,
+                size,
+                corner.patch,
+                corner.window_at(&coherent.transform),
+                options,
+                &mut search,
+            )
+            .filter(|p| p.distance(predicted) <= allowed);
+            hit.or(first[index])
+        })
+        .collect()
 }
 
 /// Builds the final `Registration` from a fitted set of corner marks, refusing a
@@ -1153,17 +1487,19 @@ fn locate_by_patch(
             .step_by(coarse as usize)
             .map(move |dx| (centre_x + dx, centre_y + dy))
     });
-    let best = correlation_grid(scan, patch, &stats, points);
+    // Coarse pass subsamples rows by 2 (2x faster) when stamp height >= 16;
+    // fine pass uses every row for exact peak localization.
+    let coarse_row_step = if ph >= 16 { 2 } else { 1 };
+    let coarse_stats = if coarse_row_step == 2 {
+        StampStats::build_strided(patch, 2)
+    } else {
+        stats
+    };
+    let best = correlation_grid_strided(scan, patch, &coarse_stats, points, coarse_row_step);
     let best = if let Some((_, bx, by)) = best {
         let fine = coarse.min(4);
         let points = (-fine..=fine).flat_map(|dy| (-fine..=fine).map(move |dx| (bx + dx, by + dy)));
-        correlation_grid(scan, patch, &stats, points).map_or(best, |fine_best| {
-            if fine_best.0 > best.unwrap_or((0.0, 0, 0)).0 {
-                Some(fine_best)
-            } else {
-                best
-            }
-        })
+        correlation_grid_strided(scan, patch, &stats, points, 1)
     } else {
         best
     };
@@ -1206,39 +1542,55 @@ pub fn correlation_at_pub(scan: &Gray, x: isize, y: isize, patch: &Gray2) -> f64
 /// once instead of once per grid point.
 /// The stamp's own sums (`sum_p`, `sum_pp`): fixed for a given stamp, so they
 /// are computed once for a whole correlation sweep instead of once per point.
+#[derive(Clone, Copy)]
 struct StampStats {
     sum_p: f64,
-    sum_pp: f64,
-    n: f64,
+    var_p: f64,
+    inv_n: f64,
 }
 
 impl StampStats {
     /// Sums the stamp once; called at the start of a sweep.
     fn build(patch: &Gray2) -> Self {
+        Self::build_strided(patch, 1)
+    }
+
+    fn build_strided(patch: &Gray2, row_step: usize) -> Self {
         let (mut sum_p, mut sum_pp) = (0u64, 0u64);
-        for &value in &patch.pixels {
-            let v = u64::from(value);
-            sum_p += v;
-            sum_pp += v * v;
+        let mut count = 0u64;
+        let pw = patch.width;
+        let mut py = 0;
+        while py < patch.height {
+            let row = &patch.pixels[py * pw..(py + 1) * pw];
+            for &value in row {
+                let v = u64::from(value);
+                sum_p += v;
+                sum_pp += v * v;
+            }
+            count += pw as u64;
+            py += row_step;
         }
+        let n = count as f64;
+        let inv_n = 1.0 / n;
+        let sum_p = sum_p as f64;
+        let var_p = sum_pp as f64 - sum_p * sum_p * inv_n;
         Self {
-            sum_p: sum_p as f64,
-            sum_pp: sum_pp as f64,
-            n: patch.width as f64 * patch.height as f64,
+            sum_p,
+            var_p,
+            inv_n,
         }
     }
 }
 
 /// Normalised correlation of `patch` at every point of the grid, sharing the
-/// stamp sums. Returns the best point and score.
-/// Normalised correlation of `patch` at every point of the grid, sharing the
 /// stamp sums and scanning rows in order (vectorisable, no clamping). Returns
 /// the best point and score.
-fn correlation_grid(
+fn correlation_grid_strided(
     scan: &Gray,
     patch: &Gray2,
     stats: &StampStats,
     points: impl IntoIterator<Item = (isize, isize)>,
+    row_step: usize,
 ) -> Option<(f64, isize, isize)> {
     let (pw, ph) = (patch.width, patch.height);
     let pixels = scan.pixels();
@@ -1250,26 +1602,28 @@ fn correlation_grid(
         if tx < 0 || ty < 0 || tx + pw as isize > sw || ty + ph as isize > sh {
             continue;
         }
-        // u32 accumulators: max per-pixel product 65025 and n < 2^16 fit
-        // comfortably, and 32-bit lanes vectorize twice as wide as 64-bit.
-        let (mut sum_s, mut sum_ss, mut sum_ps) = (0u32, 0u32, 0u32);
-        for py in 0..ph {
+        // i32 accumulators via i16 widening let LLVM emit AVX2 `vpmaddwd`
+        // (16 pixels/cycle). Max value: 65025 * (pw*ph < 32000) < 2^31.
+        let (mut sum_s, mut sum_ss, mut sum_ps) = (0i32, 0i32, 0i32);
+        let mut py = 0;
+        while py < ph {
             let stamp_row = py * pw;
             let scan_row = ((ty + py as isize) * sw) as usize + tx as usize;
-            for px in 0..pw {
-                let stamp = u32::from(stamp[stamp_row + px]);
-                let scan_value = u32::from(pixels[scan_row + px]);
-                sum_s += scan_value;
-                sum_ss += scan_value * scan_value;
-                sum_ps += stamp * scan_value;
+            let s_slice = &stamp[stamp_row..stamp_row + pw];
+            let p_slice = &pixels[scan_row..scan_row + pw];
+            for (&st, &sc) in s_slice.iter().zip(p_slice) {
+                let st = i32::from(i16::from(st));
+                let sc = i32::from(i16::from(sc));
+                sum_s += sc;
+                sum_ss += sc * sc;
+                sum_ps += st * sc;
             }
+            py += row_step;
         }
-        let n = stats.n;
         let (sum_s, sum_ss, sum_ps) = (f64::from(sum_s), f64::from(sum_ss), f64::from(sum_ps));
-        let cov = sum_ps - stats.sum_p * sum_s / n;
-        let var_p = stats.sum_pp - stats.sum_p * stats.sum_p / n;
-        let var_s = sum_ss - sum_s * sum_s / n;
-        let denom = (var_p * var_s).sqrt();
+        let cov = sum_ps - stats.sum_p * sum_s * stats.inv_n;
+        let var_s = sum_ss - sum_s * sum_s * stats.inv_n;
+        let denom = (stats.var_p * var_s).sqrt();
         let score = if denom < 1e-6 { 0.0 } else { cov / denom };
         if best.as_ref().map_or(true, |b| score > b.0) {
             best = Some((score, tx, ty));
@@ -1457,22 +1811,39 @@ fn darkest_window(
     // win over the real mark. Centres are therefore kept fully inside.
     let margin = window as usize + 1;
     let step = darkness_step(size);
-    let grid_cols = (x1 - x0).max(1) / step + 1;
-    let grid_rows = (y1 - y0).max(1) / step + 1;
-    let grid_cost = grid_cols as u64 * grid_rows as u64 * (2 * window + 1).pow(2) as u64;
-    let mut best: Option<(f64, usize, usize)> = None;
-    let mut y = y0.max(margin);
-    while y + margin < scan.height() && y <= y1 {
-        let mut x = x0.max(margin);
-        while x + margin < scan.width() && x <= x1 {
-            let darkness = search.window_mean(scan, x as isize, y as isize, window, grid_cost);
-            if best.map_or(true, |b| darkness > b.0) {
-                best = Some((darkness, x, y));
-            }
-            x += step;
-        }
-        y += step;
+    let y_start = y0.max(margin);
+    let y_end = y1.min(scan.height().saturating_sub(margin + 1));
+    let x_start = x0.max(margin);
+    let x_end = x1.min(scan.width().saturating_sub(margin + 1));
+    if x_start > x_end || y_start > y_end {
+        return None;
     }
+    let win_side = (2 * window + 1) as usize;
+    let roi_x0 = x_start - window as usize;
+    let roi_y0 = y_start - window as usize;
+    let roi_x1 = x_end + window as usize + 1;
+    let roi_y1 = y_end + window as usize + 1;
+
+    let area_u32 = (win_side * win_side) as u32;
+    let max_sum = 255 * area_u32;
+    let best: Option<(f64, usize, usize)> = search
+        .search_sliding(
+            scan,
+            roi_x0,
+            roi_y0,
+            roi_x1,
+            roi_y1,
+            x_start,
+            x_end,
+            y_start,
+            y_end,
+            step,
+            window as usize,
+        )
+        .map(|(min_bright, bx, by)| {
+            let darkness = f64::from(max_sum - min_bright) / f64::from(area_u32);
+            (darkness, bx, by)
+        });
 
     let (darkness, cx, cy) = best?;
     Some((darkness, cx, cy))
@@ -1553,91 +1924,136 @@ pub fn locate_mark_for_test(
     )
 }
 
-/// Integral image of the inverted scan, so the darkness search can price a
-/// window with four lookups instead of summing it. Built lazily: small search
-/// windows are cheaper summed directly, so the build waits until the sweeps
-/// have touched about one scan's worth of pixels in total.
-struct DarknessIntegral {
-    width: usize,
-    data: Vec<u32>,
-}
-
-/// Shared state of the corner searches of one `register_by_marks` call.
-struct DarknessSearch {
-    integral: Option<DarknessIntegral>,
-    swept: u64,
-}
+/// Shared scratch state of the corner searches.
+/// Uses an L1-resident 1D sliding vertical column-sum strip (`u16` per column)
+/// to find the darkest square window with minimal memory traffic and zero
+/// full-image allocations.
+struct DarknessSearch;
 
 impl DarknessSearch {
     fn new() -> Self {
-        Self {
-            integral: None,
-            swept: 0,
-        }
+        Self
     }
 
-    /// Mean darkness of one window of the grid, building the integral once the
-    /// accumulated sweep cost has paid for it.
-    fn window_mean(
+    #[allow(clippy::too_many_arguments)]
+    fn search_sliding(
         &mut self,
         scan: &Gray,
-        x: isize,
-        y: isize,
-        window: isize,
-        grid_cost: u64,
-    ) -> f64 {
-        if self.integral.is_none() {
-            self.swept += grid_cost;
-            if self.swept > (scan.width() * scan.height()) as u64 {
-                self.integral = Some(DarknessIntegral::build(scan));
-            }
-        }
-        match &self.integral {
-            Some(built) => built.window_mean(x, y, window),
-            None => mean_darkness(scan, x, y, window),
-        }
-    }
-}
-
-impl DarknessIntegral {
-    fn build(scan: &Gray) -> Self {
-        let (width, height) = (scan.width(), scan.height());
+        roi_x0: usize,
+        _roi_y0: usize,
+        roi_x1: usize,
+        _roi_y1: usize,
+        x_start: usize,
+        x_end: usize,
+        y_start: usize,
+        y_end: usize,
+        step: usize,
+        half: usize,
+    ) -> Option<(u32, usize, usize)> {
+        let roi_w = roi_x1 - roi_x0;
+        let win_side = 2 * half + 1;
         let pixels = scan.pixels();
-        let mut data = vec![0u32; (width + 1) * (height + 1)];
-        for y in 0..height {
-            let mut row = 0u32;
-            for x in 0..width {
-                row += u32::from(255 - pixels[y * width + x]);
-                data[(y + 1) * (width + 1) + x + 1] = data[y * (width + 1) + x + 1] + row;
-            }
-        }
-        Self { width, data }
-    }
+        let sw = scan.width();
 
-    /// Mean darkness of the square window around the centre; the caller keeps
-    /// windows fully inside the scan, so no clamping here either.
-    fn window_mean(&self, cx: isize, cy: isize, half: isize) -> f64 {
-        let stride = self.width + 1;
-        let (xa, ya) = ((cx - half) as usize, (cy - half) as usize);
-        let (xb, yb) = ((cx + half + 1) as usize, (cy + half + 1) as usize);
-        let sum = self.data[yb * stride + xb] + self.data[ya * stride + xa]
-            - self.data[ya * stride + xb]
-            - self.data[yb * stride + xa];
-        f64::from(sum) / f64::from(((xb - xa) * (yb - ya)) as u32)
+        DARKNESS_COL_SCRATCH.with(|cell| {
+            let mut col_sum = cell.borrow_mut();
+            col_sum.clear();
+            col_sum.resize(roi_w, 0);
+
+            // Initialize vertical column sums for y = y_start: rows [y_start - half ..= y_start + half].
+            // win_side <= 255 so u16 cannot overflow (255 * 255 = 65025 <= 65535).
+            let init_top = y_start - half;
+            let init_bot = y_start + half;
+            for ry in init_top..=init_bot {
+                let row = &pixels[ry * sw + roi_x0..ry * sw + roi_x1];
+                for (acc, &px) in col_sum.iter_mut().zip(row) {
+                    *acc += u16::from(px);
+                }
+            }
+
+            let mut min_bright = u32::MAX;
+            let mut best_pos: Option<(usize, usize)> = None;
+            let mut y = y_start;
+            loop {
+                // Scan horizontally at step intervals using the L1-cached u16 col_sum.
+                let mut x = x_start;
+                while x <= x_end {
+                    let lx = x - half - roi_x0;
+                    let mut sum = 0u32;
+                    for &c in &col_sum[lx..lx + win_side] {
+                        sum += u32::from(c);
+                    }
+                    if best_pos.is_none() || sum < min_bright {
+                        min_bright = sum;
+                        best_pos = Some((x, y));
+                    }
+                    x += step;
+                }
+
+                let next_y = y + step;
+                if next_y > y_end {
+                    break;
+                }
+                if step < win_side {
+                    // Slide vertical window down by `step` rows.
+                    let sub_start = y - half;
+                    let add_start = y + half + 1;
+                    for k in 0..step {
+                        let sub_row = &pixels
+                            [(sub_start + k) * sw + roi_x0..(sub_start + k) * sw + roi_x1];
+                        let add_row = &pixels
+                            [(add_start + k) * sw + roi_x0..(add_start + k) * sw + roi_x1];
+                        for ((acc, &a), &s) in col_sum.iter_mut().zip(add_row).zip(sub_row) {
+                            *acc = *acc + u16::from(a) - u16::from(s);
+                        }
+                    }
+                } else {
+                    col_sum.fill(0);
+                    for ry in (next_y - half)..=(next_y + half) {
+                        let row = &pixels[ry * sw + roi_x0..ry * sw + roi_x1];
+                        for (acc, &px) in col_sum.iter_mut().zip(row) {
+                            *acc += u16::from(px);
+                        }
+                    }
+                }
+                y = next_y;
+            }
+            best_pos.map(|(bx, by)| (min_bright, bx, by))
+        })
     }
 }
 
-/// Mean ink of a square window, sampled on a coarse grid.
-///
-/// A corner mark is a solid block, so a subsample of the window is enough to rank
-/// candidates; the winner is then measured exactly by `refine_center`. Summing
-/// every pixel here instead of subsampling costs more than the rest of the
-/// pipeline together.
+/// Mean ink of a square window.
 fn mean_darkness(scan: &Gray, cx: isize, cy: isize, half: isize) -> f64 {
+    let w = scan.width() as isize;
+    let h = scan.height() as isize;
+    let x0 = cx - half;
+    let y0 = cy - half;
+    let x1 = cx + half;
+    let y1 = cy + half;
     let mut sum = 0u32;
+    if x0 >= 0 && y0 >= 0 && x1 < w && y1 < h {
+        let pixels = scan.pixels();
+        let stride = scan.width();
+        let ux0 = x0 as usize;
+        let ux1 = x1 as usize;
+        let uy0 = y0 as usize;
+        let uy1 = y1 as usize;
+        let side = (ux1 - ux0 + 1) as u32;
+        for y in uy0..=uy1 {
+            let row = &pixels[y * stride + ux0..=y * stride + ux1];
+            let mut row_px = 0u32;
+            for &p in row {
+                row_px += u32::from(p);
+            }
+            sum += 255 * side - row_px;
+        }
+        let count = side * (uy1 - uy0 + 1) as u32;
+        return f64::from(sum) / f64::from(count.max(1));
+    }
     let mut count = 0u32;
-    for y in (cy - half)..=(cy + half) {
-        for x in (cx - half)..=(cx + half) {
+    for y in y0..=y1 {
+        for x in x0..=x1 {
             sum += 255 - u32::from(scan.get_signed(x, y));
             count += 1;
         }

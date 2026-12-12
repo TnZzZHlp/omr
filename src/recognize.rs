@@ -7,6 +7,7 @@ use crate::geometry::{Homography, Rect};
 use crate::gray::Gray;
 use crate::registration::{self, AlignmentMode, DetectOptions, Registration};
 use crate::template::{Block, BlockKind, Page, Template};
+use rayon::prelude::*;
 use serde::Serialize;
 
 /// Tuning knobs for a reading. The defaults work for every template in the
@@ -210,9 +211,13 @@ pub fn register_scan_with(
     let page = template
         .page(page_index)
         .ok_or_else(|| Error::Template(format!("template has no page {page_index}")))?;
-    let work = match crop {
-        Some(rect) => scan.sub_image(rect),
-        None => scan.clone(),
+    let cropped;
+    let work: &Gray = match crop {
+        Some(rect) => {
+            cropped = scan.sub_image(rect);
+            &cropped
+        }
+        None => scan,
     };
     // The template's `minrate` says how full a corner mark must be. A 0 (or
     // small) value means the generator did not measure a solid mark — the JSON
@@ -236,19 +241,19 @@ pub fn register_scan_with(
         }
     }
     let registration = if controls.check_back_flip {
-        registration::register(page, &work, registration_options)?
+        registration::register(page, work, registration_options)?
     } else {
-        registration::register_upright(page, &work, registration_options)?
+        registration::register_upright(page, work, registration_options)?
     };
     let transform = &registration.transform;
     let response_transform = if registration.mode == AlignmentMode::CornerRegistered {
-        crate::layout::response_transform(page, &work, transform)
+        crate::layout::response_transform(page, work, transform)
     } else {
         *transform
     };
     let mut recognition = read_page(
         page,
-        &work,
+        work,
         transform,
         &response_transform,
         options,
@@ -337,7 +342,74 @@ fn read_page_with_mode(
         .iter()
         .filter(|b| b.kind == BlockKind::Question)
         .collect();
-    let measured = measure_questions(scan, response_transform, &question_blocks, options);
+    let has_questions = !question_blocks.is_empty();
+    let has_digits = page
+        .blocks
+        .iter()
+        .any(|b| b.kind == BlockKind::CandidateNumber);
+    let barcode_block = page
+        .blocks
+        .iter()
+        .find(|b| b.kind == BlockKind::Barcode);
+    let active_stages =
+        usize::from(has_questions) + usize::from(has_digits) + usize::from(barcode_block.is_some());
+
+    let (measured, candidate_number, barcode) = if active_stages >= 2 {
+        let (measured, (candidate_number, barcode)) = rayon::join(
+            || {
+                if has_questions {
+                    measure_questions(scan, response_transform, &question_blocks, options)
+                } else {
+                    Vec::new()
+                }
+            },
+            || {
+                if has_digits && barcode_block.is_some() {
+                    rayon::join(
+                        || read_candidate_number(page, scan, response_transform, options),
+                        || {
+                            barcode_block.and_then(|block| {
+                                barcode::decode_block_with_mode(
+                                    scan,
+                                    transform,
+                                    block.area,
+                                    barcode_mode,
+                                )
+                                .ok()
+                            })
+                        },
+                    )
+                } else {
+                    let cand = if has_digits {
+                        read_candidate_number(page, scan, response_transform, options)
+                    } else {
+                        None
+                    };
+                    let bar = barcode_block.and_then(|block| {
+                        barcode::decode_block_with_mode(scan, transform, block.area, barcode_mode)
+                            .ok()
+                    });
+                    (cand, bar)
+                }
+            },
+        );
+        (measured, candidate_number, barcode)
+    } else {
+        let measured = if has_questions {
+            measure_questions(scan, response_transform, &question_blocks, options)
+        } else {
+            Vec::new()
+        };
+        let cand = if has_digits {
+            read_candidate_number(page, scan, response_transform, options)
+        } else {
+            None
+        };
+        let bar = barcode_block.and_then(|block| {
+            barcode::decode_block_with_mode(scan, transform, block.area, barcode_mode).ok()
+        });
+        (measured, cand, bar)
+    };
     let mut selections = Vec::new();
     for (block, cells) in question_blocks.iter().zip(&measured) {
         let mut s = selection(block, cells, options.decide);
@@ -381,16 +453,6 @@ fn read_page_with_mode(
         .iter()
         .find(|b| b.kind == BlockKind::Absent)
         .map(|block| read_absent(scan, transform, block, options));
-
-    let barcode = page
-        .blocks
-        .iter()
-        .find(|b| b.kind == BlockKind::Barcode)
-        .and_then(|block| {
-            barcode::decode_block_with_mode(scan, transform, block.area, barcode_mode).ok()
-        });
-
-    let candidate_number = read_candidate_number(page, scan, response_transform, options);
 
     let review_count = selections.iter().filter(|s| s.needs_review).count()
         + multiple.iter().filter(|m| m.needs_review).count()
@@ -603,20 +665,59 @@ fn measure_questions(
     }
 
     let mut measured = vec![Vec::new(); blocks.len()];
-    for members in &groups {
-        let siblings: Vec<&Block> = members.iter().map(|&i| blocks[i]).collect();
-        if siblings.len() >= 3 {
-            for (&index, cells) in members.iter().zip(fill::measure_group(
-                scan,
-                transform,
-                &siblings,
-                options.measure,
-            )) {
+    if groups.len() > 1 {
+        let group_results: Vec<Vec<(usize, Vec<CellMeasure>)>> = groups
+            .par_iter()
+            .map(|members| {
+                let siblings: Vec<&Block> = members.iter().map(|&i| blocks[i]).collect();
+                if siblings.len() >= 3 {
+                    members
+                        .iter()
+                        .copied()
+                        .zip(fill::measure_group(
+                            scan,
+                            transform,
+                            &siblings,
+                            options.measure,
+                        ))
+                        .collect()
+                } else {
+                    members
+                        .iter()
+                        .copied()
+                        .zip(&siblings)
+                        .map(|(index, block)| {
+                            (
+                                index,
+                                fill::measure_solo_block(scan, transform, block, options.measure),
+                            )
+                        })
+                        .collect()
+                }
+            })
+            .collect();
+        for res in group_results {
+            for (index, cells) in res {
                 measured[index] = cells;
             }
-        } else {
-            for (&index, block) in members.iter().zip(&siblings) {
-                measured[index] = fill::measure_solo_block(scan, transform, block, options.measure);
+        }
+    } else {
+        for members in &groups {
+            let siblings: Vec<&Block> = members.iter().map(|&i| blocks[i]).collect();
+            if siblings.len() >= 3 {
+                for (&index, cells) in members.iter().zip(fill::measure_group(
+                    scan,
+                    transform,
+                    &siblings,
+                    options.measure,
+                )) {
+                    measured[index] = cells;
+                }
+            } else {
+                for (&index, block) in members.iter().zip(&siblings) {
+                    measured[index] =
+                        fill::measure_solo_block(scan, transform, block, options.measure);
+                }
             }
         }
     }

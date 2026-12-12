@@ -8,6 +8,11 @@ use crate::error::{Error, Result};
 use crate::geometry::{Homography, Point, Rect};
 use crate::gray::Gray;
 use rayon::prelude::*;
+use std::cell::RefCell;
+
+thread_local! {
+    static BARCODE_INK_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Symbol patterns of Code 128 in element widths, indexed by symbol value.
 const PATTERNS: [&str; 107] = [
@@ -123,57 +128,177 @@ pub fn decode_block_with_mode(
         None
     };
     let col_taps = col_taps.as_ref();
-    let mut ink = vec![0.0f64; rows * cols];
-    let pixels = scan.pixels();
-    let stride = scan.width();
-    ink.par_chunks_mut(cols).enumerate().for_each(|(y, line)| {
-        let ty = area.y0 + y as f64;
-        match col_taps {
-            Some((lefts, rights, weights)) => {
-                let sy = transform.apply(Point::new(area.x0, ty)).y - 0.5;
-                let row_y = sy.floor();
-                let fy = sy - row_y;
-                let y0 = (row_y as isize).clamp(0, scan.height() as isize - 1) as usize;
-                let y1 = (row_y as isize + 1).clamp(0, scan.height() as isize - 1) as usize;
-                let (row_top, row_bottom) = (y0 * stride, y1 * stride);
-                let top_w = 1.0 - fy;
-                let scale = 1.0 / 255.0;
-                for (x, ((&xa, &xb), &fx)) in lefts
-                    .iter()
-                    .zip(rights.iter())
-                    .zip(weights.iter())
-                    .enumerate()
-                {
-                    let value = &mut line[x];
-                    let w_l = 1.0 - fx;
-                    let top = (f64::from(pixels[row_top + xa as usize]) * w_l
-                        + f64::from(pixels[row_top + xb as usize]) * fx)
-                        * top_w;
-                    let bottom = (f64::from(pixels[row_bottom + xa as usize]) * w_l
-                        + f64::from(pixels[row_bottom + xb as usize]) * fx)
-                        * fy;
-                    *value = 255.0 * scale - (top + bottom) * scale;
-                }
-            }
-            None => {
-                for (x, value) in line.iter_mut().enumerate() {
-                    let tx = area.x0 + x as f64;
-                    let p = transform.apply(Point::new(tx, ty));
-                    *value = (255.0 - scan.sample(p)) / 255.0;
-                }
-            }
-        }
-    });
+    let c0 = transform.apply(Point::new(area.x0, area.y0));
+    let c1 = transform.apply(Point::new(area.x1, area.y0));
+    let c2 = transform.apply(Point::new(area.x0, area.y1));
+    let c3 = transform.apply(Point::new(area.x1, area.y1));
+    let safe_max_x = scan.width() as f64 - 1.6;
+    let safe_max_y = scan.height() as f64 - 1.6;
+    let all_safe = c0.x >= 0.6
+        && c0.y >= 0.6
+        && c0.x <= safe_max_x
+        && c0.y <= safe_max_y
+        && c1.x >= 0.6
+        && c1.y >= 0.6
+        && c1.x <= safe_max_x
+        && c1.y <= safe_max_y
+        && c2.x >= 0.6
+        && c2.y >= 0.6
+        && c2.x <= safe_max_x
+        && c2.y <= safe_max_y
+        && c3.x >= 0.6
+        && c3.y >= 0.6
+        && c3.x <= safe_max_x
+        && c3.y <= safe_max_y;
 
-    if mode != BarcodeMode::LinearOnly {
-        if let Some(qr) = decode_qr(&ink, cols, rows) {
-            return Ok(qr);
+    BARCODE_INK_SCRATCH.with(|cell| {
+        let mut ink_buf = cell.borrow_mut();
+        let needed = rows * cols;
+        if ink_buf.len() < needed {
+            ink_buf.resize(needed, 0.0);
         }
+        let ink = &mut ink_buf[..needed];
+        let pixels = scan.pixels();
+        let stride = scan.width();
+        let fill_row = |(y, line): (usize, &mut [f32])| {
+            let ty = area.y0 + y as f64;
+            match col_taps {
+                Some((lefts, rights, weights)) => {
+                    let sy = transform.apply(Point::new(area.x0, ty)).y - 0.5;
+                    let row_y = sy.floor();
+                    let fy = (sy - row_y) as f32;
+                    let y0 = (row_y as isize).clamp(0, scan.height() as isize - 1) as usize;
+                    let y1 = (row_y as isize + 1).clamp(0, scan.height() as isize - 1) as usize;
+                    let (row_top, row_bottom) = (y0 * stride, y1 * stride);
+                    let top_w = 1.0 - fy;
+                    let scale = 1.0f32 / 255.0f32;
+                    for (x, ((&xa, &xb), &fx_f64)) in lefts
+                        .iter()
+                        .zip(rights.iter())
+                        .zip(weights.iter())
+                        .enumerate()
+                    {
+                        let fx = fx_f64 as f32;
+                        let w_l = 1.0 - fx;
+                        let top = (f32::from(pixels[row_top + xa as usize]) * w_l
+                            + f32::from(pixels[row_top + xb as usize]) * fx)
+                            * top_w;
+                        let bottom = (f32::from(pixels[row_bottom + xa as usize]) * w_l
+                            + f32::from(pixels[row_bottom + xb as usize]) * fx)
+                            * fy;
+                        line[x] = 1.0 - (top + bottom) * scale;
+                    }
+                }
+                None => {
+                    let m = transform.coefficients();
+                    let scale = 1.0f32 / 255.0f32;
+                    let span_x = cols.saturating_sub(1) as f64;
+                    if all_safe && (m[6] * span_x).abs() < 1e-4 {
+                        let inv_span = if cols > 1 { 1.0 / span_x } else { 0.0 };
+                        let p0 = transform.apply(Point::new(area.x0, ty));
+                        let p1 = transform.apply(Point::new(area.x0 + span_x, ty));
+                        let dpx = ((p1.x - p0.x) * inv_span) as f32;
+                        let dpy = ((p1.y - p0.y) * inv_span) as f32;
+                        let mut px = p0.x as f32;
+                        let mut py = p0.y as f32;
+                        for value in line.iter_mut() {
+                            *value = (255.0 - scan.sample_in_bounds_f32_xy(px, py)) * scale;
+                            px += dpx;
+                            py += dpy;
+                        }
+                    } else if all_safe {
+                        // 16-pixel piecewise-linear projective stepping: 16x fewer
+                        // divisions with < 0.0005 px midpoint warp error.
+                        let mut nx = m[0] * area.x0 + m[1] * ty + m[2];
+                        let mut ny = m[3] * area.x0 + m[4] * ty + m[5];
+                        let mut nw = m[6] * area.x0 + m[7] * ty + m[8];
+                        let (dnx, dny, dnw) = (m[0], m[3], m[6]);
+                        let mut p0x = (nx / nw) as f32;
+                        let mut p0y = (ny / nw) as f32;
+                        const SEG: usize = 16;
+                        const INV_SEG: f32 = 1.0 / SEG as f32;
+                        let mut chunks = line.chunks_exact_mut(SEG);
+                        for chunk in &mut chunks {
+                            nx += dnx * SEG as f64;
+                            ny += dny * SEG as f64;
+                            nw += dnw * SEG as f64;
+                            let p1x = (nx / nw) as f32;
+                            let p1y = (ny / nw) as f32;
+                            let dpx = (p1x - p0x) * INV_SEG;
+                            let dpy = (p1y - p0y) * INV_SEG;
+                            let mut px = p0x;
+                            let mut py = p0y;
+                            for value in chunk.iter_mut() {
+                                *value = (255.0 - scan.sample_in_bounds_f32_xy(px, py)) * scale;
+                                px += dpx;
+                                py += dpy;
+                            }
+                            p0x = p1x;
+                            p0y = p1y;
+                        }
+                        for value in chunks.into_remainder().iter_mut() {
+                            let inv_w = 1.0 / nw;
+                            *value = (255.0
+                                - scan.sample_in_bounds_f32_xy(
+                                    (nx * inv_w) as f32,
+                                    (ny * inv_w) as f32,
+                                ))
+                                * scale;
+                            nx += dnx;
+                            ny += dny;
+                            nw += dnw;
+                        }
+                    } else {
+                        let mut nx = m[0] * area.x0 + m[1] * ty + m[2];
+                        let mut ny = m[3] * area.x0 + m[4] * ty + m[5];
+                        let mut nw = m[6] * area.x0 + m[7] * ty + m[8];
+                        let (dnx, dny, dnw) = (m[0], m[3], m[6]);
+                        for value in line.iter_mut() {
+                            let inv_w = if nw.abs() < 1e-12 { 1e12 } else { 1.0 / nw };
+                            *value = ((255.0 - scan.sample(Point::new(nx * inv_w, ny * inv_w)))
+                                / 255.0) as f32;
+                            nx += dnx;
+                            ny += dny;
+                            nw += dnw;
+                        }
+                    }
+                }
+            }
+        };
+        if rows * cols >= 24_000 {
+            ink.par_chunks_mut(cols)
+                .enumerate()
+                .with_min_len(8)
+                .for_each(fill_row);
+        } else {
+            ink.chunks_mut(cols).enumerate().for_each(fill_row);
+        }
+
         if mode == BarcodeMode::QrOnly {
-            return Err(Error::Decode("no QR code found".into()));
+            return decode_qr(ink, cols, rows)
+                .ok_or_else(|| Error::Decode("no QR code found".into()));
         }
-    }
 
+        let linear_result = decode_linear(ink, cols, rows);
+        if let Ok(decoded) = linear_result {
+            if decoded.check_ok || mode == BarcodeMode::LinearOnly {
+                return Ok(decoded);
+            }
+            if let Some(qr) = decode_qr(ink, cols, rows) {
+                return Ok(qr);
+            }
+            return Ok(decoded);
+        }
+        if mode != BarcodeMode::LinearOnly {
+            if let Some(qr) = decode_qr(ink, cols, rows) {
+                return Ok(qr);
+            }
+        }
+        linear_result
+    })
+}
+
+fn decode_linear(ink: &[f32], cols: usize, rows: usize) -> Result<BarcodeResult> {
     // A barcode row changes from ink to paper many times across the block; a row
     // of text changes a few times and a blank row not at all. Counting those
     // transitions therefore finds the symbol rows even when a line of text is
@@ -193,17 +318,6 @@ pub fn decode_block_with_mode(
         ));
     }
 
-    // The fractions are of the busiest row, and that row is not always a bar
-    // row: a line of text printed across the sticker changes ink to paper more
-    // often than the symbol does. Lower fractions add the symbol band as well;
-    // a text band is then dropped by the height test below, and an extra band
-    // only costs a decode attempt, because a validated check symbol ends the
-    // search.
-    // Frames, dashed borders and printed rules can change ink to paper more often than the
-    // symbol itself, so `busiest` is not a safe reference: a dash pattern spanning the whole
-    // block reaches 122 transitions while the bar rows only reach 32, and every fraction of
-    // `busiest` then misses the symbol entirely. Sweep several absolute thresholds as well and
-    // let the check-symbol test reject whatever is not a barcode.
     let mut thresholds: Vec<usize> = [0.8f64, 0.65, 0.5, 0.4, 0.3]
         .iter()
         .map(|f| (busiest as f64 * f) as usize)
@@ -238,42 +352,32 @@ pub fn decode_block_with_mode(
     }
 
     let mut best: Option<BarcodeResult> = None;
+    let mut profile = vec![0.0f64; cols];
     for (top, bottom) in bands {
-        // The symbol is printed inside a wide block and its exact left edge
-        // varies with the printer, so the horizontal extent is measured from the
-        // band rather than taken from the template.
-        let mut column_ink = vec![0.0f64; cols];
+        profile.fill(0.0);
         for line in ink[top * cols..(bottom + 1) * cols].chunks(cols) {
-            for (target, value) in column_ink.iter_mut().zip(line) {
-                *target += *value;
+            for (target, &value) in profile.iter_mut().zip(line) {
+                *target += f64::from(value);
             }
         }
-        let row_count = (bottom - top + 1) as f64;
-        for value in &mut column_ink {
-            *value /= row_count;
+        let inv_rows = 1.0 / (bottom - top + 1) as f64;
+        let mut tallest = 0.0f64;
+        for value in &mut profile {
+            *value *= inv_rows;
+            if *value > tallest {
+                tallest = *value;
+            }
         }
-        let tallest = column_ink.iter().copied().fold(0.0, f64::max);
-        let edges: Vec<usize> = (0..cols)
-            .filter(|x| column_ink[*x] > tallest * 0.25)
-            .collect();
-        let (Some(&first), Some(&last)) = (edges.first(), edges.last()) else {
+        let edge_cut = tallest * 0.25;
+        let Some(first) = profile.iter().position(|&v| v > edge_cut) else {
             continue;
         };
-        let mut profile = vec![0.0f64; cols];
-        for line in ink[top * cols..(bottom + 1) * cols].chunks(cols) {
-            for (target, value) in profile.iter_mut().zip(line) {
-                *target += value;
-            }
-        }
-        let count = (bottom - top + 1) as f64;
-        for value in &mut profile {
-            *value /= count;
-        }
+        let Some(last) = profile.iter().rposition(|&v| v > edge_cut) else {
+            continue;
+        };
         let window = &profile[first..=last];
         for level in [0.35, 0.5, 0.6] {
             for chunk in run_lengths(window, level) {
-                // A symbol can still have a few stray elements at either end, so
-                // the decoder tries the chunk with its edges trimmed as well.
                 let candidate = decode_elements(std::slice::from_ref(&chunk));
                 if candidate.check_ok {
                     return Ok(candidate);
@@ -305,10 +409,10 @@ pub fn decode_block_with_mode(
 /// The block is enlarged before detection: a sticker printed at roughly one
 /// scan pixel per module leaves the grid too coarse for reliable error
 /// correction, while the smoother copied grid can be sampled.
-fn decode_qr(ink: &[f64], cols: usize, rows: usize) -> Option<BarcodeResult> {
+fn decode_qr(ink: &[f32], cols: usize, rows: usize) -> Option<BarcodeResult> {
     let pixels: Vec<u8> = ink
         .iter()
-        .map(|value| (255.0 * (1.0 - value)).round().clamp(0.0, 255.0) as u8)
+        .map(|value| (255.0 * (1.0 - f64::from(*value))).round().clamp(0.0, 255.0) as u8)
         .collect();
     let source = image::GrayImage::from_raw(cols as u32, rows as u32, pixels)?;
     let scaled = image::imageops::resize(

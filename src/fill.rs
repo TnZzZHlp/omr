@@ -118,19 +118,31 @@ impl Default for DecideOptions {
 #[derive(Clone, Debug)]
 pub struct Patch {
     /// Resampled gray levels, row-major, 0 = black.
-    values: Vec<f64>,
+    values: Vec<f32>,
+    mean: f64,
     pub width: usize,
     pub height: usize,
 }
 
 impl Patch {
-    /// Mean gray level; 255 for an empty patch.
-    pub fn mean(&self) -> f64 {
-        if self.values.is_empty() {
+    fn from_values(values: Vec<f32>, width: usize, height: usize) -> Self {
+        let mean = if values.is_empty() {
             255.0
         } else {
-            self.values.iter().sum::<f64>() / self.values.len() as f64
+            values.iter().map(|&v| f64::from(v)).sum::<f64>() / values.len() as f64
+        };
+        Self {
+            values,
+            mean,
+            width,
+            height,
         }
+    }
+
+    /// Mean gray level; 255 for an empty patch.
+    #[inline]
+    pub fn mean(&self) -> f64 {
+        self.mean
     }
 }
 
@@ -157,98 +169,421 @@ pub fn sample_patch_sized(
     let radius = ((rect.width() / width as f64) * 0.5 - 0.35).clamp(0.0, 1.5);
     let (width, height) = (width.max(1), height.max(1));
     let mut values = Vec::with_capacity(width * height);
-    for y in 0..height {
-        let ty = rect.y0 + (y as f64 + 0.5) * rect.height() / height as f64;
-        for x in 0..width {
-            let tx = rect.x0 + (x as f64 + 0.5) * rect.width() / width as f64;
-            values.push(average_around(
-                scan,
-                transform.apply(Point::new(tx, ty)),
-                radius,
-            ));
+    let step_x = rect.width() / width as f64;
+    let step_y = rect.height() / height as f64;
+    let x_start = rect.x0 + 0.5 * step_x;
+    let y_start = rect.y0 + 0.5 * step_y;
+
+    let mut offsets_f32 = [(0.0f32, 0.0f32); 49];
+    let mut offsets_f64 = [(0.0f64, 0.0f64); 49];
+    let mut offset_len = 0usize;
+    if radius > 0.35 {
+        let step = radius.max(0.5);
+        let r2 = radius * radius + 1e-9;
+        let steps = 3isize;
+        for iy in -steps..=steps {
+            let dy = iy as f64 * step / steps as f64;
+            for ix in -steps..=steps {
+                let dx = ix as f64 * step / steps as f64;
+                if dx * dx + dy * dy <= r2 {
+                    offsets_f32[offset_len] = (dx as f32, dy as f32);
+                    offsets_f64[offset_len] = (dx, dy);
+                    offset_len += 1;
+                }
+            }
         }
     }
-    Patch {
-        values,
-        width,
-        height,
+    let inv_offsets = if offset_len > 0 {
+        1.0f32 / offset_len as f32
+    } else {
+        1.0f32
+    };
+
+    // Check if the 4 corners (+ disc radius) lie strictly inside the safe
+    // bilinear interior so the inner loop needs zero bounds checks.
+    let margin = radius + 1.0;
+    let c0 = transform.apply(Point::new(rect.x0, rect.y0));
+    let c1 = transform.apply(Point::new(rect.x1, rect.y0));
+    let c2 = transform.apply(Point::new(rect.x0, rect.y1));
+    let c3 = transform.apply(Point::new(rect.x1, rect.y1));
+    let safe_min = margin + 0.6;
+    let safe_max_x = scan.width() as f64 - margin - 1.6;
+    let safe_max_y = scan.height() as f64 - margin - 1.6;
+    let all_safe = c0.x >= safe_min
+        && c0.y >= safe_min
+        && c0.x <= safe_max_x
+        && c0.y <= safe_max_y
+        && c1.x >= safe_min
+        && c1.y >= safe_min
+        && c1.x <= safe_max_x
+        && c1.y <= safe_max_y
+        && c2.x >= safe_min
+        && c2.y >= safe_min
+        && c2.x <= safe_max_x
+        && c2.y <= safe_max_y
+        && c3.x >= safe_min
+        && c3.y >= safe_min
+        && c3.x <= safe_max_x
+        && c3.y <= safe_max_y;
+
+    let m = transform.coefficients();
+    if transform.is_affine() {
+        let w = if m[8].abs() < 1e-12 { 1e-12 } else { m[8] };
+        let inv_w = 1.0 / w;
+        let (a, b, c, d, e, f) = (
+            m[0] * inv_w,
+            m[1] * inv_w,
+            m[2] * inv_w,
+            m[3] * inv_w,
+            m[4] * inv_w,
+            m[5] * inv_w,
+        );
+        let (dpx_x, dpy_x) = (a * step_x, d * step_x);
+        let (dpx_y, dpy_y) = (b * step_y, e * step_y);
+        let mut row_x = a * x_start + b * y_start + c;
+        let mut row_y = d * x_start + e * y_start + f;
+        if offset_len == 0 {
+            if all_safe {
+                for _ in 0..height {
+                    let mut px = row_x;
+                    let mut py = row_y;
+                    for _ in 0..width {
+                        values.push(scan.sample_in_bounds_f32(px, py));
+                        px += dpx_x;
+                        py += dpy_x;
+                    }
+                    row_x += dpx_y;
+                    row_y += dpy_y;
+                }
+            } else {
+                for _ in 0..height {
+                    let mut px = row_x;
+                    let mut py = row_y;
+                    for _ in 0..width {
+                        values.push(scan.sample(Point::new(px, py)) as f32);
+                        px += dpx_x;
+                        py += dpy_x;
+                    }
+                    row_x += dpx_y;
+                    row_y += dpy_y;
+                }
+            }
+        } else if all_safe {
+            let offs = &offsets_f32[..offset_len];
+            for _ in 0..height {
+                let mut px = row_x;
+                let mut py = row_y;
+                for _ in 0..width {
+                    let pxf = px as f32;
+                    let pyf = py as f32;
+                    let mut sum = 0.0f32;
+                    for &(dx, dy) in offs {
+                        sum += scan.sample_in_bounds_f32_xy(pxf + dx, pyf + dy);
+                    }
+                    values.push(sum * inv_offsets);
+                    px += dpx_x;
+                    py += dpy_x;
+                }
+                row_x += dpx_y;
+                row_y += dpy_y;
+            }
+        } else {
+            let offs = &offsets_f64[..offset_len];
+            for _ in 0..height {
+                let mut px = row_x;
+                let mut py = row_y;
+                for _ in 0..width {
+                    let mut sum = 0.0f32;
+                    for &(dx, dy) in offs {
+                        sum += scan.sample(Point::new(px + dx, py + dy)) as f32;
+                    }
+                    values.push(sum * inv_offsets);
+                    px += dpx_x;
+                    py += dpy_x;
+                }
+                row_x += dpx_y;
+                row_y += dpy_y;
+            }
+        }
+    } else {
+        let (dnx_x, dny_x, dnw_x) = (m[0] * step_x, m[3] * step_x, m[6] * step_x);
+        let (dnx_y, dny_y, dnw_y) = (m[1] * step_y, m[4] * step_y, m[7] * step_y);
+        let mut row_nx = m[0] * x_start + m[1] * y_start + m[2];
+        let mut row_ny = m[3] * x_start + m[4] * y_start + m[5];
+        let mut row_nw = m[6] * x_start + m[7] * y_start + m[8];
+        let span_x = (width.saturating_sub(1)) as f64;
+        let inv_span = if width > 1 { 1.0 / span_x } else { 0.0 };
+        let nearly_linear = (dnw_x * span_x).abs() < 1e-6;
+        if offset_len == 0 {
+            if all_safe && nearly_linear {
+                for _ in 0..height {
+                    let p0x = row_nx / row_nw;
+                    let p0y = row_ny / row_nw;
+                    let end_nw = row_nw + dnw_x * span_x;
+                    let p1x = (row_nx + dnx_x * span_x) / end_nw;
+                    let p1y = (row_ny + dny_x * span_x) / end_nw;
+                    let dpx = (p1x - p0x) * inv_span;
+                    let dpy = (p1y - p0y) * inv_span;
+                    let mut px = p0x;
+                    let mut py = p0y;
+                    for _ in 0..width {
+                        values.push(scan.sample_in_bounds_f32(px, py));
+                        px += dpx;
+                        py += dpy;
+                    }
+                    row_nx += dnx_y;
+                    row_ny += dny_y;
+                    row_nw += dnw_y;
+                }
+            } else if all_safe {
+                for _ in 0..height {
+                    let mut nx = row_nx;
+                    let mut ny = row_ny;
+                    let mut nw = row_nw;
+                    for _ in 0..width {
+                        let inv_w = 1.0 / nw;
+                        values.push(scan.sample_in_bounds_f32(nx * inv_w, ny * inv_w));
+                        nx += dnx_x;
+                        ny += dny_x;
+                        nw += dnw_x;
+                    }
+                    row_nx += dnx_y;
+                    row_ny += dny_y;
+                    row_nw += dnw_y;
+                }
+            } else {
+                for _ in 0..height {
+                    let mut nx = row_nx;
+                    let mut ny = row_ny;
+                    let mut nw = row_nw;
+                    for _ in 0..width {
+                        let w = if nw.abs() < 1e-12 { 1e-12 } else { nw };
+                        values.push(scan.sample(Point::new(nx / w, ny / w)) as f32);
+                        nx += dnx_x;
+                        ny += dny_x;
+                        nw += dnw_x;
+                    }
+                    row_nx += dnx_y;
+                    row_ny += dny_y;
+                    row_nw += dnw_y;
+                }
+            }
+        } else if all_safe && nearly_linear {
+            let offs = &offsets_f32[..offset_len];
+            for _ in 0..height {
+                let p0x = row_nx / row_nw;
+                let p0y = row_ny / row_nw;
+                let end_nw = row_nw + dnw_x * span_x;
+                let p1x = (row_nx + dnx_x * span_x) / end_nw;
+                let p1y = (row_ny + dny_x * span_x) / end_nw;
+                let dpx = (p1x - p0x) * inv_span;
+                let dpy = (p1y - p0y) * inv_span;
+                let mut px = p0x;
+                let mut py = p0y;
+                for _ in 0..width {
+                    let pxf = px as f32;
+                    let pyf = py as f32;
+                    let mut sum = 0.0f32;
+                    for &(dx, dy) in offs {
+                        sum += scan.sample_in_bounds_f32_xy(pxf + dx, pyf + dy);
+                    }
+                    values.push(sum * inv_offsets);
+                    px += dpx;
+                    py += dpy;
+                }
+                row_nx += dnx_y;
+                row_ny += dny_y;
+                row_nw += dnw_y;
+            }
+        } else if all_safe {
+            let offs = &offsets_f32[..offset_len];
+            for _ in 0..height {
+                let mut nx = row_nx;
+                let mut ny = row_ny;
+                let mut nw = row_nw;
+                for _ in 0..width {
+                    let inv_w = 1.0 / nw;
+                    let pxf = (nx * inv_w) as f32;
+                    let pyf = (ny * inv_w) as f32;
+                    let mut sum = 0.0f32;
+                    for &(dx, dy) in offs {
+                        sum += scan.sample_in_bounds_f32_xy(pxf + dx, pyf + dy);
+                    }
+                    values.push(sum * inv_offsets);
+                    nx += dnx_x;
+                    ny += dny_x;
+                    nw += dnw_x;
+                }
+                row_nx += dnx_y;
+                row_ny += dny_y;
+                row_nw += dnw_y;
+            }
+        } else {
+            let offs = &offsets_f64[..offset_len];
+            for _ in 0..height {
+                let mut nx = row_nx;
+                let mut ny = row_ny;
+                let mut nw = row_nw;
+                for _ in 0..width {
+                    let w = if nw.abs() < 1e-12 { 1e-12 } else { nw };
+                    let px = nx / w;
+                    let py = ny / w;
+                    let mut sum = 0.0f32;
+                    for &(dx, dy) in offs {
+                        sum += scan.sample(Point::new(px + dx, py + dy)) as f32;
+                    }
+                    values.push(sum * inv_offsets);
+                    nx += dnx_x;
+                    ny += dny_x;
+                    nw += dnw_x;
+                }
+                row_nx += dnx_y;
+                row_ny += dny_y;
+                row_nw += dnw_y;
+            }
+        }
     }
+    Patch::from_values(values, width, height)
 }
 
-/// Mean of the scan over a small disc around `p`.
-///
-/// Sampling a downscaled scan at a single point picks one of the original
-/// pixels, so thin strokes alias away; averaging keeps their weight.
-fn average_around(scan: &Gray, p: Point, radius: f64) -> f64 {
-    if radius <= 0.35 {
-        return scan.sample(p);
-    }
-    let step = radius.max(0.5);
-    let mut sum = 0.0;
-    let mut count = 0.0;
-    let steps = 3isize;
-    for iy in -steps..=steps {
-        for ix in -steps..=steps {
-            let dx = ix as f64 * step / steps as f64;
-            let dy = iy as f64 * step / steps as f64;
-            if dx * dx + dy * dy > radius * radius + 1e-9 {
-                continue;
-            }
-            sum += scan.sample(Point::new(p.x + dx, p.y + dy));
-            count += 1.0;
+#[inline(always)]
+fn cmp_swap(a: &mut u32, b: &mut u32) {
+    let lo = (*a).min(*b);
+    let hi = (*a).max(*b);
+    *a = lo;
+    *b = hi;
+}
+
+/// Exact upper median (`len / 2`) for small `u32` arrays using branchless
+/// compare-exchange networks (compiles to `min`/`max` cmov / AVX2 `vpminud`).
+#[inline(always)]
+fn small_upper_median(buf: &mut [u32]) -> u32 {
+    match buf.len() {
+        1 => buf[0],
+        2 => buf[0].max(buf[1]),
+        3 => {
+            let (mut a, mut b, mut c) = (buf[0], buf[1], buf[2]);
+            cmp_swap(&mut a, &mut b);
+            cmp_swap(&mut b, &mut c);
+            cmp_swap(&mut a, &mut b);
+            b
         }
-    }
-    if count > 0.0 {
-        sum / count
-    } else {
-        scan.sample(p)
+        4 => {
+            let (mut a, mut b, mut c, mut d) = (buf[0], buf[1], buf[2], buf[3]);
+            cmp_swap(&mut a, &mut b);
+            cmp_swap(&mut c, &mut d);
+            cmp_swap(&mut a, &mut c);
+            cmp_swap(&mut b, &mut d);
+            cmp_swap(&mut b, &mut c);
+            c
+        }
+        5 => {
+            let (mut a, mut b, mut c, mut d, mut e) = (buf[0], buf[1], buf[2], buf[3], buf[4]);
+            cmp_swap(&mut a, &mut b);
+            cmp_swap(&mut c, &mut d);
+            cmp_swap(&mut a, &mut c);
+            cmp_swap(&mut b, &mut d);
+            cmp_swap(&mut b, &mut e);
+            cmp_swap(&mut b, &mut c);
+            cmp_swap(&mut c, &mut e);
+            cmp_swap(&mut c, &mut d);
+            c
+        }
+        len => {
+            if len <= 12 {
+                for i in 1..len {
+                    let key = buf[i];
+                    let mut j = i;
+                    while j > 0 && buf[j - 1] > key {
+                        buf[j] = buf[j - 1];
+                        j -= 1;
+                    }
+                    buf[j] = key;
+                }
+                buf[len / 2]
+            } else {
+                let mid = len / 2;
+                let (_, nth, _) = buf.select_nth_unstable(mid);
+                *nth
+            }
+        }
     }
 }
 
 /// Per-pixel median of several patches, i.e. the printed appearance with
 /// marks and noise voted away. Requires at least two patches of equal size.
 pub fn median_patch(patches: &[Patch]) -> Patch {
+    let refs: Vec<&Patch> = patches.iter().collect();
+    median_patch_refs(&refs)
+}
+
+fn median_patch_refs(patches: &[&Patch]) -> Patch {
     let size = patches
         .first()
         .map_or(PATCH_W * PATCH_H, |p| p.values.len());
     let mut values = Vec::with_capacity(size);
-    let mut column: Vec<f64> = Vec::with_capacity(patches.len());
-    for index in 0..size {
-        column.clear();
-        for patch in patches {
-            if let Some(value) = patch.values.get(index) {
-                column.push(*value);
+    let n = patches.len();
+    let uniform_len = patches.iter().all(|p| p.values.len() == size);
+    if uniform_len && n > 0 && n <= 64 {
+        let mut stack_col = [0u32; 64];
+        for index in 0..size {
+            for (k, patch) in patches.iter().enumerate() {
+                stack_col[k] = patch.values[index].to_bits();
+            }
+            values.push(f32::from_bits(small_upper_median(&mut stack_col[..n])));
+        }
+    } else if n <= 64 {
+        let mut stack_col = [0u32; 64];
+        for index in 0..size {
+            let mut len = 0usize;
+            for patch in patches {
+                if let Some(&value) = patch.values.get(index) {
+                    stack_col[len] = value.to_bits();
+                    len += 1;
+                }
+            }
+            if len == 0 {
+                values.push(255.0);
+            } else {
+                values.push(f32::from_bits(small_upper_median(&mut stack_col[..len])));
             }
         }
-        column.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        values.push(column.get(column.len() / 2).copied().unwrap_or(255.0));
+    } else {
+        let mut column: Vec<u32> = Vec::with_capacity(n);
+        for index in 0..size {
+            column.clear();
+            for patch in patches {
+                if let Some(&value) = patch.values.get(index) {
+                    column.push(value.to_bits());
+                }
+            }
+            if column.is_empty() {
+                values.push(255.0);
+            } else {
+                let mid = column.len() / 2;
+                let (_, nth, _) = column.select_nth_unstable(mid);
+                values.push(f32::from_bits(*nth));
+            }
+        }
     }
-    Patch {
+    Patch::from_values(
         values,
-        width: patches.first().map_or(PATCH_W, |p| p.width),
-        height: patches.first().map_or(PATCH_H, |p| p.height),
-    }
+        patches.first().map_or(PATCH_W, |p| p.width),
+        patches.first().map_or(PATCH_H, |p| p.height),
+    )
 }
 
 /// Baseline for one column of a multi-row block: the median of the clean
 /// rows, which is the printed appearance of that column.
-///
-/// A filled cell is much darker than the printed bracket, so cells that are
-/// already clearly inked are left out before taking the median; otherwise a
-/// strongly marked row would darken the reference and shrink its own contrast.
 pub fn column_baseline(patches: &[&Patch]) -> Option<Patch> {
     let lightest = patches.iter().map(|p| p.mean()).fold(f64::MIN, f64::max);
-    column_baseline_from(patches, lightest)
+    column_baseline_with_clean_count(patches, lightest).0
 }
 
-fn column_baseline_from(patches: &[&Patch], lightest: f64) -> Option<Patch> {
+fn column_baseline_with_clean_count(patches: &[&Patch], lightest: f64) -> (Option<Patch>, usize) {
     if patches.len() < 3 {
-        return None;
+        return (None, 0);
     }
-    // Score each row by its deep-ink fraction: printed strokes barely move
-    // it, a pencil mark dominates it. Only rows near the cleanest fraction
-    // vote, and only when their mean is near the lightest cell in the group,
-    // so a column whose every row is marked cannot baseline itself.
     let fractions: Vec<f64> = patches.iter().map(|p| deep_ink_fraction(p)).collect();
     let cleanest = fractions.iter().copied().fold(f64::MAX, f64::min);
     let clean: Vec<&Patch> = patches
@@ -259,34 +594,100 @@ fn column_baseline_from(patches: &[&Patch], lightest: f64) -> Option<Patch> {
         })
         .map(|(patch, _)| *patch)
         .collect();
+    let clean_count = clean.len();
+    let usable: &[&Patch] = if clean_count >= 2 { &clean } else { patches };
+    (Some(median_patch_refs(usable)), clean_count)
+}
 
-    // Fall back to every row when marking is so heavy that nothing is clean.
-    let usable: Vec<&Patch> = if clean.len() >= 2 {
-        clean
+/// Counts surviving pixels after binary erosion on row bitmasks (`width <= 64`).
+fn count_eroded_bits(rows: &[u64], width: usize, size: usize) -> usize {
+    if size <= 1 {
+        return rows.iter().map(|r| r.count_ones() as usize).sum();
+    }
+    let height = rows.len();
+    if width <= size || height <= size {
+        return 0;
+    }
+    let half = size / 2;
+    let valid_x_mask = if width - half >= 64 {
+        u64::MAX
     } else {
-        patches.to_vec()
+        (1u64 << (width - half)) - 1
+    } & !((1u64 << half) - 1);
+
+    // Horizontal erosion: bit `x` survives iff bits `[x - half .. x - half + size)` are all 1.
+    // Equivalent to shifting `row` left by `half - dx` (or right by `dx - half`) for `dx in 0..size`.
+    let mut h_eroded = [0u64; 128];
+    let h_buf: &mut [u64] = if height <= 128 {
+        &mut h_eroded[..height]
+    } else {
+        // Fallback rarely hit
+        return 0;
     };
-    let owned: Vec<Patch> = usable.iter().map(|p| (*p).clone()).collect();
-    Some(median_patch(&owned))
+    for (y, &r) in rows.iter().enumerate() {
+        let mut acc = valid_x_mask;
+        for dx in 0..size {
+            let shifted = if dx <= half {
+                r << (half - dx)
+            } else {
+                r >> (dx - half)
+            };
+            acc &= shifted;
+        }
+        h_buf[y] = acc;
+    }
+    let mut count = 0usize;
+    for y in half..height - half {
+        let mut acc = h_buf[y - half];
+        for dy in 1..size {
+            acc &= h_buf[y + dy - half];
+        }
+        count += acc.count_ones() as usize;
+    }
+    count
 }
 
 /// Measures one cell against its column baseline: a pixel counts as ink when
 /// it is darker than the baseline by the ink margin. The eroded fraction is
 /// the score that decides the reading.
 fn measure_against(patch: &Patch, baseline: &Patch, options: MeasureOptions) -> CellMeasure {
-    let total = patch.values.len().max(1) as f64;
+    let len = patch.values.len();
+    let total = len.max(1) as f64;
+    let width = PATCH_W;
+    let height = len / width.max(1);
+    let erode_size = options.erode.max(1);
+    if width <= 64 && height <= 128 && width * height == len {
+        let mut rows = [0u64; 128];
+        let mut residual_cnt = 0usize;
+        let margin = options.ink_margin as f32;
+        for (y, row_slot) in rows.iter_mut().enumerate().take(height) {
+            let row_start = y * width;
+            let p_row = &patch.values[row_start..row_start + width];
+            let b_row = &baseline.values[row_start..row_start + width];
+            let mut bits = 0u64;
+            for (x, (&pv, &bv)) in p_row.iter().zip(b_row).enumerate() {
+                if bv - pv > margin {
+                    bits |= 1u64 << x;
+                }
+            }
+            residual_cnt += bits.count_ones() as usize;
+            *row_slot = bits;
+        }
+        let solid_cnt = count_eroded_bits(&rows[..height], width, erode_size);
+        return CellMeasure {
+            residual: residual_cnt as f64 / total,
+            solid: solid_cnt as f64 / total,
+            mean_level: patch.mean(),
+        };
+    }
+    let margin = options.ink_margin as f32;
     let mask: Vec<bool> = patch
         .values
         .iter()
         .zip(&baseline.values)
-        .map(|(value, base)| base - value > options.ink_margin)
+        .map(|(value, base)| base - value > margin)
         .collect();
-    let solid = erode(
-        &mask,
-        PATCH_W,
-        patch.values.len() / PATCH_W.max(1),
-        options.erode.max(1),
-    );
+    let solid = erode(&mask, width, height, erode_size);
     CellMeasure {
         residual: mask.iter().filter(|v| **v).count() as f64 / total,
         solid: solid.iter().filter(|v| **v).count() as f64 / total,
@@ -295,19 +696,36 @@ fn measure_against(patch: &Patch, baseline: &Patch, options: MeasureOptions) -> 
 }
 
 /// Measures a single cell on its own.
-///
-/// Page-number boxes and the absence bracket are printed shapes, so the cell is
-/// judged by how dark its interior is: an empty box keeps a bright centre even
-/// though its outline is ink, a filled one does not.
 fn measure_solo(patch: &Patch, options: MeasureOptions) -> CellMeasure {
-    // A single cell is judged on its whole area. An empty option keeps a mostly
-    // bright interior inside its printed bracket, while a marked one is filled in
-    // solidly, so the mean level separates them without any background estimate.
-    let paper = patch.values.iter().copied().fold(0.0f64, f64::max);
-    let cutoff = paper - options.ink_margin;
+    let paper = patch.values.iter().copied().fold(0.0f32, f32::max);
+    let cutoff = paper - options.ink_margin as f32;
+    let len = patch.values.len();
+    let total = len.max(1) as f64;
+    let erode_size = options.erode.max(1);
+    if patch.width <= 64 && patch.height <= 128 && patch.width * patch.height == len {
+        let mut rows = [0u64; 128];
+        let mut residual_cnt = 0usize;
+        for (y, row_slot) in rows.iter_mut().enumerate().take(patch.height) {
+            let row_start = y * patch.width;
+            let p_row = &patch.values[row_start..row_start + patch.width];
+            let mut bits = 0u64;
+            for (x, &pv) in p_row.iter().enumerate() {
+                if pv < cutoff {
+                    bits |= 1u64 << x;
+                }
+            }
+            residual_cnt += bits.count_ones() as usize;
+            *row_slot = bits;
+        }
+        let solid_cnt = count_eroded_bits(&rows[..patch.height], patch.width, erode_size);
+        return CellMeasure {
+            residual: residual_cnt as f64 / total,
+            solid: solid_cnt as f64 / total,
+            mean_level: patch.mean(),
+        };
+    }
     let mask: Vec<bool> = patch.values.iter().map(|v| *v < cutoff).collect();
-    let solid = erode(&mask, patch.width, patch.height, options.erode.max(1));
-    let total = patch.values.len().max(1) as f64;
+    let solid = erode(&mask, patch.width, patch.height, erode_size);
     CellMeasure {
         residual: mask.iter().filter(|v| **v).count() as f64 / total,
         solid: solid.iter().filter(|v| **v).count() as f64 / total,
@@ -341,21 +759,20 @@ pub fn measure_group(
             .max()
             .unwrap_or(PATCH_H),
     );
-    let patches: Vec<Vec<Patch>> = siblings
-        .par_iter()
-        .map(|block| {
-            block
-                .cells
-                .iter()
-                .map(|cell| sample_patch_sized(scan, transform, cell.rect, PATCH_W, lattice_h))
-                .collect()
-        })
-        .collect();
+    let total_cells: usize = siblings.iter().map(|b| b.cells.len()).sum();
+    let sample_row = |block: &&Block| -> Vec<Patch> {
+        block
+            .cells
+            .iter()
+            .map(|cell| sample_patch_sized(scan, transform, cell.rect, PATCH_W, lattice_h))
+            .collect()
+    };
+    let patches: Vec<Vec<Patch>> = if total_cells >= 24 && siblings.len() >= 4 {
+        siblings.par_iter().map(sample_row).collect()
+    } else {
+        siblings.iter().map(sample_row).collect()
+    };
 
-    // Question blocks declare the same options in every row and digit columns
-    // declare the same digits in every column, so a cell's position in its
-    // block is the shape it prints; the number of positions is therefore the
-    // cell count, not the highest column index.
     let positions = siblings
         .iter()
         .map(|b| b.cells.len())
@@ -366,26 +783,23 @@ pub fn measure_group(
         .flatten()
         .map(Patch::mean)
         .fold(f64::MIN, f64::max);
-    let baselines: Vec<Option<Patch>> = (0..positions)
-        .map(|column| {
-            let stacked: Vec<&Patch> = patches.iter().filter_map(|row| row.get(column)).collect();
-            column_baseline_from(&stacked, lightest)
-        })
-        .collect();
-
-    // A column whose rows are almost all marked has no clean reference: its
-    // median is the mark itself, and subtracting it erases real answers (a
-    // column of five C marks would read blank). Measure such columns on
-    // their own, like ungrouped blocks.
-    let clean_counts: Vec<usize> = (0..positions)
-        .map(|column| {
-            let stacked: Vec<&Patch> = patches.iter().filter_map(|row| row.get(column)).collect();
-            column_clean_count(&stacked, lightest)
-        })
-        .collect();
+    let mut baselines: Vec<Option<Patch>> = Vec::with_capacity(positions);
+    let mut clean_counts: Vec<usize> = Vec::with_capacity(positions);
+    let mut stacked: Vec<&Patch> = Vec::with_capacity(patches.len());
+    for column in 0..positions {
+        stacked.clear();
+        for row in &patches {
+            if let Some(p) = row.get(column) {
+                stacked.push(p);
+            }
+        }
+        let (base, clean_cnt) = column_baseline_with_clean_count(&stacked, lightest);
+        baselines.push(base);
+        clean_counts.push(clean_cnt);
+    }
 
     patches
-        .par_iter()
+        .iter()
         .map(|row| {
             row.iter()
                 .enumerate()
@@ -403,7 +817,7 @@ pub fn measure_group(
 /// Fraction of a patch that is deeply darkened relative to its own brightest
 /// pixels: near zero for printed strokes, large for a pencil mark.
 fn deep_ink_fraction(patch: &Patch) -> f64 {
-    let paper = patch.values.iter().copied().fold(0.0f64, f64::max);
+    let paper = patch.values.iter().copied().fold(0.0f32, f32::max);
     let total = patch.values.len().max(1) as f64;
     patch
         .values
@@ -411,23 +825,6 @@ fn deep_ink_fraction(patch: &Patch) -> f64 {
         .filter(|v| paper - **v > 60.0)
         .count() as f64
         / total
-}
-
-/// Number of rows light enough to vote for a column baseline: the same test
-/// `column_baseline` uses to pick its clean rows.
-fn column_clean_count(patches: &[&Patch], lightest: f64) -> usize {
-    if patches.len() < 3 {
-        return 0;
-    }
-    let fractions: Vec<f64> = patches.iter().map(|p| deep_ink_fraction(p)).collect();
-    let cleanest = fractions.iter().copied().fold(f64::MAX, f64::min);
-    patches
-        .iter()
-        .zip(fractions.iter())
-        .filter(|(patch, fraction)| {
-            **fraction - cleanest < 0.25 && patch.mean() >= lightest - BASELINE_MEAN_MARGIN
-        })
-        .count()
 }
 
 /// Samples a rectangle at its native template resolution.
@@ -451,19 +848,15 @@ pub fn sample_native(scan: &Gray, transform: &Homography, rect: Rect) -> Patch {
             // One sample per pixel of the cell: a filled box has crisp edges and
             // bilinear blending would soften exactly the boundary that separates
             // a marked cell from its printed bracket.
-            values.push(f64::from(
+            values.push(f32::from(
                 scan.get(p.x.round().max(0.0) as usize, p.y.round().max(0.0) as usize),
             ));
         }
     }
-    Patch {
-        values,
-        width,
-        height,
-    }
+    Patch::from_values(values, width, height)
 }
 
-/// Measures every cell of a block on its own, in parallel.
+/// Measures every cell of a block on its own.
 pub fn measure_solo_block(
     scan: &Gray,
     transform: &Homography,
@@ -472,7 +865,7 @@ pub fn measure_solo_block(
 ) -> Vec<CellMeasure> {
     block
         .cells
-        .par_iter()
+        .iter()
         .map(|cell| measure_solo(&sample_native(scan, transform, cell.rect), options))
         .collect()
 }
