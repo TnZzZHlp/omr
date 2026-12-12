@@ -1,0 +1,14 @@
+{
+  "page": 1,
+  "template_id": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+  "registration": {
+    "mode": "CornerRegistered",
+    "max_residual": 0.0,
+    "rotation_deg": -0.0,
+    "scale_x": 1.001,
+    "scale_y": 1.003
+  },
+  "selections": [],
+  "review_count": 0,
+  "overlay": "00002395:724d33f9b8aca5d2"
+}

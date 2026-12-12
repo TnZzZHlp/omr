@@ -186,14 +186,14 @@
       "name": "24",
       "selected": "C",
       "needs_review": false,
-      "confidence": 0.91
+      "confidence": 0.92
     },
     {
       "question": 25,
       "name": "25",
       "selected": "B",
       "needs_review": false,
-      "confidence": 0.9
+      "confidence": 0.93
     },
     {
       "question": 26,
@@ -228,7 +228,7 @@
       "name": "30",
       "selected": "D",
       "needs_review": false,
-      "confidence": 0.91
+      "confidence": 0.94
     }
   ],
   "review_count": 0,

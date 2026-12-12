@@ -72,14 +72,14 @@
       "name": "S#6",
       "selected": "C",
       "needs_review": false,
-      "confidence": 0.95
+      "confidence": 0.93
     },
     {
       "question": 7,
       "name": "S#7",
       "selected": "B",
       "needs_review": false,
-      "confidence": 0.76
+      "confidence": 0.98
     },
     {
       "question": 8,
@@ -100,7 +100,7 @@
       "name": "S#10",
       "selected": "C",
       "needs_review": false,
-      "confidence": 0.98
+      "confidence": 0.97
     },
     {
       "question": 11,
@@ -244,5 +244,5 @@
     }
   ],
   "review_count": 0,
-  "overlay": "00008ad2:5784b03ead5b8957"
+  "overlay": "00008ad2:28c1006ee32719f7"
 }

@@ -1,0 +1,110 @@
+{
+  "page": 0,
+  "template_id": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+  "registration": {
+    "mode": "CornerRegistered",
+    "max_residual": 0.0,
+    "rotation_deg": 0.03,
+    "scale_x": 1.003,
+    "scale_y": 1.001
+  },
+  "page_number": {
+    "name": "PNO",
+    "selected": "1",
+    "needs_review": false,
+    "confidence": 0.85
+  },
+  "barcode": {
+    "text": "20240918",
+    "check_ok": true
+  },
+  "absent": false,
+  "selections": [
+    {
+      "question": 1,
+      "name": "1",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.99
+    },
+    {
+      "question": 2,
+      "name": "2",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 0.97
+    },
+    {
+      "question": 3,
+      "name": "3",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 0.95
+    },
+    {
+      "question": 4,
+      "name": "4",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 0.97
+    },
+    {
+      "question": 5,
+      "name": "5",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 6,
+      "name": "6",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 0.99
+    },
+    {
+      "question": 7,
+      "name": "7",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 8,
+      "name": "8",
+      "selected": "A",
+      "needs_review": false,
+      "confidence": 0.98
+    }
+  ],
+  "multiple": [
+    {
+      "name": "9",
+      "question": 9,
+      "selected": [
+        "B",
+        "D"
+      ],
+      "needs_review": false
+    },
+    {
+      "name": "10",
+      "question": 10,
+      "selected": [
+        "B",
+        "C"
+      ],
+      "needs_review": false
+    },
+    {
+      "name": "11",
+      "question": 11,
+      "selected": [
+        "A"
+      ],
+      "needs_review": false
+    }
+  ],
+  "review_count": 0,
+  "overlay": "000050e8:ed0742140fc59834"
+}

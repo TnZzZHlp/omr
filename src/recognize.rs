@@ -418,17 +418,31 @@ fn read_page_with_mode(
     }
     selections.sort_by_key(|s| s.question.unwrap_or(u32::MAX));
 
-    // Multiple-select rows are measured on their own: a column baseline needs
-    // clean rows to build from, and a page carries too few of these to count on
-    // one being blank. `read_multiple` compares each row against its own
-    // lightest cell instead.
-    let mut multiple: Vec<MultipleSelection> = page
+    // Multiple-select rows use a column baseline when at least three rows share
+    // a column: any unmarked cell is itself clean so its printed bracket is
+    // subtracted out, while a column whose every row is marked falls back to
+    // solo measurement. Smaller groups keep solo measurement.
+    let multiple_blocks: Vec<&Block> = page
         .blocks
         .iter()
         .filter(|b| b.kind == BlockKind::Multiple)
-        .map(|block| {
-            let cells = fill::measure_solo_block(scan, transform, block, options.measure);
-            read_multiple(block, &cells, options.decide, weight)
+        .collect();
+    let (multiple_measured, multiple_grouped) = if multiple_blocks.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        measure_questions_with_grouping(scan, response_transform, &multiple_blocks, options)
+    };
+    let mut multiple: Vec<MultipleSelection> = multiple_blocks
+        .iter()
+        .zip(&multiple_measured)
+        .zip(&multiple_grouped)
+        .map(|((block, cells), &grouped)| {
+            let margin = if grouped {
+                MULTIPLE_GROUP_MARGIN
+            } else {
+                MULTIPLE_MARGIN
+            };
+            read_multiple(block, cells, options.decide, margin, weight)
         })
         .collect();
     multiple.sort_by_key(|m| m.question.unwrap_or(u32::MAX));
@@ -550,12 +564,18 @@ fn read_candidate_number(
 /// a cell well clear of it, printing noise does not.
 const MULTIPLE_MARGIN: f64 = 0.20;
 
+/// Lower margin when multiple-select rows are measured against a column
+/// baseline, where printed brackets are subtracted out and blank cells sit near
+/// zero rather than ~0.15.
+const MULTIPLE_GROUP_MARGIN: f64 = 0.14;
+
 /// Reads a multiple-select question: every option clearly darker than the
 /// lightest option of the same row is reported.
 fn read_multiple(
     block: &Block,
     cells: &[CellMeasure],
     options: DecideOptions,
+    margin: f64,
     weight: f64,
 ) -> MultipleSelection {
     let best = cells.iter().map(|c| c.solid).fold(0.0f64, f64::max);
@@ -564,7 +584,7 @@ fn read_multiple(
     // reference left, so the row's own lightest cell stands in for it and the
     // margin does the separating. `min_score` keeps an almost empty row from
     // voting on noise alone.
-    let floor = (lightest + MULTIPLE_MARGIN).max(options.min_score);
+    let floor = (lightest + margin).max(options.min_score);
     let marked = best >= floor;
 
     let selected: Vec<String> = block
@@ -587,7 +607,7 @@ fn read_multiple(
         answered: !selected.is_empty(),
         needs_review: (!marked && best > options.min_score) || selected.is_empty(),
         confidence: if marked {
-            ((best - lightest) / MULTIPLE_MARGIN).clamp(0.0, 1.0) * weight
+            ((best - lightest) / margin).clamp(0.0, 1.0) * weight
         } else {
             0.0
         },
@@ -636,6 +656,15 @@ fn measure_questions(
     blocks: &[&Block],
     options: Options,
 ) -> Vec<Vec<CellMeasure>> {
+    measure_questions_with_grouping(scan, transform, blocks, options).0
+}
+
+fn measure_questions_with_grouping(
+    scan: &Gray,
+    transform: &Homography,
+    blocks: &[&Block],
+    options: Options,
+) -> (Vec<Vec<CellMeasure>>, Vec<bool>) {
     // Group by column: blocks whose first-row cell edges all sit within
     // `TOLERANCE` px of the group's representative form one group. Template
     // generators jitter edges by a pixel between rows, so exact signatures
@@ -661,6 +690,15 @@ fn measure_questions(
         match groups.iter_mut().rev().find(|group| fits(group)) {
             Some(group) => group.push(index),
             None => groups.push(vec![index]),
+        }
+    }
+
+    let mut grouped = vec![false; blocks.len()];
+    for members in &groups {
+        if members.len() >= 3 {
+            for &index in members {
+                grouped[index] = true;
+            }
         }
     }
 
@@ -762,7 +800,7 @@ fn measure_questions(
             }
         }
     }
-    measured
+    (measured, grouped)
 }
 
 /// Turns measured cells into a `Selection` for one question block.

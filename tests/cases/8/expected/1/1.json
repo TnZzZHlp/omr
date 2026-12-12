@@ -67,7 +67,7 @@
       "name": "7",
       "selected": "C",
       "needs_review": false,
-      "confidence": 0.94
+      "confidence": 0.95
     },
     {
       "question": 8,
@@ -88,7 +88,7 @@
       "name": "10",
       "selected": "B",
       "needs_review": false,
-      "confidence": 0.9
+      "confidence": 0.91
     },
     {
       "question": 11,
@@ -298,7 +298,7 @@
       "name": "50",
       "selected": "C",
       "needs_review": false,
-      "confidence": 0.92
+      "confidence": 0.93
     },
     {
       "question": 51,
@@ -340,7 +340,7 @@
       "name": "56",
       "selected": "A",
       "needs_review": false,
-      "confidence": 0.93
+      "confidence": 0.94
     },
     {
       "question": 57,
@@ -382,14 +382,14 @@
       "name": "62",
       "selected": "A",
       "needs_review": false,
-      "confidence": 0.9
+      "confidence": 0.92
     },
     {
       "question": 63,
       "name": "63",
       "selected": "A",
       "needs_review": false,
-      "confidence": 0.93
+      "confidence": 0.94
     },
     {
       "question": 64,

@@ -595,7 +595,7 @@ fn column_baseline_with_clean_count(patches: &[&Patch], lightest: f64) -> (Optio
         .map(|(patch, _)| *patch)
         .collect();
     let clean_count = clean.len();
-    let usable: &[&Patch] = if clean_count >= 2 { &clean } else { patches };
+    let usable: &[&Patch] = if clean_count >= 1 { &clean } else { patches };
     (Some(median_patch_refs(usable)), clean_count)
 }
 
@@ -651,6 +651,37 @@ fn count_eroded_bits(rows: &[u64], width: usize, size: usize) -> usize {
 /// it is darker than the baseline by the ink margin. The eroded fraction is
 /// the score that decides the reading.
 fn measure_against(patch: &Patch, baseline: &Patch, options: MeasureOptions) -> CellMeasure {
+    let base = measure_against_shifted(patch, baseline, options, 0, 0);
+    // A 1 px phase jitter between a row and its column baseline can expose the
+    // strokes of a printed bracket as a 2 px residual band that survives
+    // erosion. For weak readings in the borderline band, check +/-1 lattice
+    // step so a shifted printed bracket is not mistaken for ink; a real pencil
+    // mark covers the cell interior and stays dark under a 1-step shift.
+    if base.solid >= 0.08 && base.solid < 0.25 {
+        let mut best = base;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let candidate = measure_against_shifted(patch, baseline, options, dx, dy);
+                if candidate.solid < best.solid {
+                    best = candidate;
+                }
+            }
+        }
+        return best;
+    }
+    base
+}
+
+fn measure_against_shifted(
+    patch: &Patch,
+    baseline: &Patch,
+    options: MeasureOptions,
+    dx: isize,
+    dy: isize,
+) -> CellMeasure {
     let len = patch.values.len();
     let total = len.max(1) as f64;
     let width = PATCH_W;
@@ -661,12 +692,13 @@ fn measure_against(patch: &Patch, baseline: &Patch, options: MeasureOptions) -> 
         let mut residual_cnt = 0usize;
         let margin = options.ink_margin as f32;
         for (y, row_slot) in rows.iter_mut().enumerate().take(height) {
-            let row_start = y * width;
-            let p_row = &patch.values[row_start..row_start + width];
-            let b_row = &baseline.values[row_start..row_start + width];
+            let by = (y as isize + dy).clamp(0, height as isize - 1) as usize;
+            let p_row = &patch.values[y * width..(y + 1) * width];
+            let b_row = &baseline.values[by * width..(by + 1) * width];
             let mut bits = 0u64;
-            for (x, (&pv, &bv)) in p_row.iter().zip(b_row).enumerate() {
-                if bv - pv > margin {
+            for (x, &pv) in p_row.iter().enumerate() {
+                let bx = (x as isize + dx).clamp(0, width as isize - 1) as usize;
+                if b_row[bx] - pv > margin {
                     bits |= 1u64 << x;
                 }
             }
@@ -681,12 +713,15 @@ fn measure_against(patch: &Patch, baseline: &Patch, options: MeasureOptions) -> 
         };
     }
     let margin = options.ink_margin as f32;
-    let mask: Vec<bool> = patch
-        .values
-        .iter()
-        .zip(&baseline.values)
-        .map(|(value, base)| base - value > margin)
-        .collect();
+    let mut mask = vec![false; len];
+    for y in 0..height {
+        let by = (y as isize + dy).clamp(0, height as isize - 1) as usize;
+        for x in 0..width {
+            let bx = (x as isize + dx).clamp(0, width as isize - 1) as usize;
+            mask[y * width + x] =
+                baseline.values[by * width + bx] - patch.values[y * width + x] > margin;
+        }
+    }
     let solid = erode(&mask, width, height, erode_size);
     CellMeasure {
         residual: mask.iter().filter(|v| **v).count() as f64 / total,
@@ -804,7 +839,7 @@ pub fn measure_group(
             row.iter()
                 .enumerate()
                 .map(|(column, patch)| match baselines.get(column).and_then(|b| b.as_ref()) {
-                    Some(baseline) if clean_counts.get(column).is_some_and(|&n| n >= 2) => {
+                    Some(baseline) if clean_counts.get(column).is_some_and(|&n| n >= 1) => {
                         measure_against(patch, baseline, options)
                     }
                     _ => measure_solo(patch, options),

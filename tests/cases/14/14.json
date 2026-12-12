@@ -1,0 +1,727 @@
+{
+    "result": {
+        "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+        "dwds": {
+            "1": [
+                {
+                    "xh": 1,
+                    "lx": 1,
+                    "ppl": 0.0,
+                    "x1": "93",
+                    "y1": "81",
+                    "x2": "135",
+                    "y2": "117",
+                    "minrate": "0",
+                    "width0": "0",
+                    "height0": "0",
+                    "ym": 1
+                },
+                {
+                    "xh": 2,
+                    "lx": 1,
+                    "ppl": 0.0,
+                    "x1": "2109",
+                    "y1": "67",
+                    "x2": "2151",
+                    "y2": "103",
+                    "minrate": "0",
+                    "width0": "0",
+                    "height0": "0",
+                    "ym": 1
+                },
+                {
+                    "xh": 3,
+                    "lx": 1,
+                    "ppl": 0.0,
+                    "x1": "111",
+                    "y1": "1486",
+                    "x2": "154",
+                    "y2": "1522",
+                    "minrate": "0",
+                    "width0": "0",
+                    "height0": "0",
+                    "ym": 1
+                },
+                {
+                    "xh": 4,
+                    "lx": 1,
+                    "ppl": 0.0,
+                    "x1": "2124",
+                    "y1": "1470",
+                    "x2": "2167",
+                    "y2": "1507",
+                    "minrate": "0",
+                    "width0": "0",
+                    "height0": "0",
+                    "ym": 1
+                }
+            ],
+            "2": [
+                {
+                    "xh": 1,
+                    "lx": 1,
+                    "ppl": 0.0,
+                    "x1": "109",
+                    "y1": "76",
+                    "x2": "152",
+                    "y2": "113",
+                    "minrate": "0",
+                    "width0": "0",
+                    "height0": "0",
+                    "ym": 2
+                },
+                {
+                    "xh": 2,
+                    "lx": 1,
+                    "ppl": 0.0,
+                    "x1": "2125",
+                    "y1": "86",
+                    "x2": "2168",
+                    "y2": "122",
+                    "minrate": "0",
+                    "width0": "0",
+                    "height0": "0",
+                    "ym": 2
+                },
+                {
+                    "xh": 3,
+                    "lx": 1,
+                    "ppl": 0.0,
+                    "x1": "100",
+                    "y1": "1484",
+                    "x2": "144",
+                    "y2": "1521",
+                    "minrate": "0",
+                    "width0": "0",
+                    "height0": "0",
+                    "ym": 2
+                },
+                {
+                    "xh": 4,
+                    "lx": 1,
+                    "ppl": 0.0,
+                    "x1": "2120",
+                    "y1": "1490",
+                    "x2": "2163",
+                    "y2": "1527",
+                    "minrate": "0",
+                    "width0": "0",
+                    "height0": "0",
+                    "ym": 2
+                }
+            ]
+        },
+        "yms": {
+            "1": {
+                "sbx": "PNO",
+                "mc": "页码",
+                "lx": 0,
+                "sbfs": 0,
+                "sbjglx": 2,
+                "dx": 0,
+                "klx": 1,
+                "stfs": 0.0,
+                "zxs": [
+                    {
+                        "sbx": "PNO",
+                        "xh": 1,
+                        "hs": 1,
+                        "ls": 4,
+                        "hlys": "1,2,4,8",
+                        "zbs": "166,88,26,14;199,88,25,14;232,88,24,13;263,87,25,14",
+                        "btz": "0",
+                        "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                        "ym": 1
+                    }
+                ],
+                "maxd": "0",
+                "dxmbd": "0",
+                "dxotherd": "0",
+                "stfsjgf": 1.0,
+                "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                "ym": 1
+            }
+        },
+        "xxds": {
+            "1": [
+                {
+                    "sbx": "KSH",
+                    "mc": "考生号",
+                    "lx": 4,
+                    "sbfs": 8,
+                    "sbjglx": 2,
+                    "dx": 1,
+                    "klx": 0,
+                    "stfs": 0.0,
+                    "zxs": [
+                        {
+                            "sbx": "KSH",
+                            "xh": 1,
+                            "hs": 1,
+                            "ls": 1,
+                            "hlys": "1",
+                            "zbs": "319,317,439,176",
+                            "btz": " ",
+                            "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                            "ym": 1
+                        }
+                    ],
+                    "maxd": "0",
+                    "dxmbd": "0",
+                    "dxotherd": "0",
+                    "stfsjgf": 1.0,
+                    "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                    "ym": 1
+                },
+                {
+                    "sbx": "QK",
+                    "mc": "缺考",
+                    "lx": 2,
+                    "sbfs": 0,
+                    "sbjglx": 2,
+                    "dx": 1,
+                    "klx": 0,
+                    "stfs": 0.0,
+                    "css": "{FKKB}",
+                    "zxs": [
+                        {
+                            "sbx": "QK",
+                            "xh": 1,
+                            "hs": 1,
+                            "ls": 1,
+                            "hlys": "1",
+                            "zbs": "283,507,17,10",
+                            "btz": "0",
+                            "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                            "ym": 1
+                        }
+                    ],
+                    "maxd": "0",
+                    "dxmbd": "0",
+                    "dxotherd": "0",
+                    "stfsjgf": 1.0,
+                    "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                    "ym": 1
+                }
+            ]
+        },
+        "sts": {
+            "1": [
+                {
+                    "sbx": "1",
+                    "mc": "1",
+                    "lx": 10,
+                    "sbfs": 0,
+                    "sbjglx": 0,
+                    "dx": 1,
+                    "klx": 0,
+                    "stfs": 5.0,
+                    "stda": "C",
+                    "zxs": [
+                        {
+                            "sbx": "1",
+                            "xh": 1,
+                            "hs": 1,
+                            "ls": 4,
+                            "hlys": "A,B,C,D",
+                            "zbs": "157,619,25,11;189,619,25,11;221,619,25,11;253,619,25,11",
+                            "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                            "ym": 1
+                        }
+                    ],
+                    "maxd": "0",
+                    "dxmbd": "0",
+                    "dxotherd": "0",
+                    "stfsjgf": 1.0,
+                    "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                    "ym": 1
+                },
+                {
+                    "sbx": "2",
+                    "mc": "2",
+                    "lx": 10,
+                    "sbfs": 0,
+                    "sbjglx": 0,
+                    "dx": 1,
+                    "klx": 0,
+                    "stfs": 5.0,
+                    "stda": "B",
+                    "zxs": [
+                        {
+                            "sbx": "2",
+                            "xh": 1,
+                            "hs": 1,
+                            "ls": 4,
+                            "hlys": "A,B,C,D",
+                            "zbs": "157,645,25,11;189,645,25,11;221,645,25,11;253,645,25,11",
+                            "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                            "ym": 1
+                        }
+                    ],
+                    "maxd": "0",
+                    "dxmbd": "0",
+                    "dxotherd": "0",
+                    "stfsjgf": 1.0,
+                    "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                    "ym": 1
+                },
+                {
+                    "sbx": "3",
+                    "mc": "3",
+                    "lx": 10,
+                    "sbfs": 0,
+                    "sbjglx": 0,
+                    "dx": 1,
+                    "klx": 0,
+                    "stfs": 5.0,
+                    "stda": "D",
+                    "zxs": [
+                        {
+                            "sbx": "3",
+                            "xh": 1,
+                            "hs": 1,
+                            "ls": 4,
+                            "hlys": "A,B,C,D",
+                            "zbs": "157,670,25,11;189,670,25,11;221,670,25,11;253,670,25,11",
+                            "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                            "ym": 1
+                        }
+                    ],
+                    "maxd": "0",
+                    "dxmbd": "0",
+                    "dxotherd": "0",
+                    "stfsjgf": 1.0,
+                    "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                    "ym": 1
+                },
+                {
+                    "sbx": "4",
+                    "mc": "4",
+                    "lx": 10,
+                    "sbfs": 0,
+                    "sbjglx": 0,
+                    "dx": 1,
+                    "klx": 0,
+                    "stfs": 5.0,
+                    "stda": "B",
+                    "zxs": [
+                        {
+                            "sbx": "4",
+                            "xh": 1,
+                            "hs": 1,
+                            "ls": 4,
+                            "hlys": "A,B,C,D",
+                            "zbs": "157,696,25,11;189,696,25,11;221,696,25,11;253,696,25,11",
+                            "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                            "ym": 1
+                        }
+                    ],
+                    "maxd": "0",
+                    "dxmbd": "0",
+                    "dxotherd": "0",
+                    "stfsjgf": 1.0,
+                    "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                    "ym": 1
+                },
+                {
+                    "sbx": "5",
+                    "mc": "5",
+                    "lx": 10,
+                    "sbfs": 0,
+                    "sbjglx": 0,
+                    "dx": 1,
+                    "klx": 0,
+                    "stfs": 5.0,
+                    "stda": "B",
+                    "zxs": [
+                        {
+                            "sbx": "5",
+                            "xh": 1,
+                            "hs": 1,
+                            "ls": 4,
+                            "hlys": "A,B,C,D",
+                            "zbs": "328,618,25,11;361,618,25,11;393,618,25,11;425,618,25,11",
+                            "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                            "ym": 1
+                        }
+                    ],
+                    "maxd": "0",
+                    "dxmbd": "0",
+                    "dxotherd": "0",
+                    "stfsjgf": 1.0,
+                    "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                    "ym": 1
+                },
+                {
+                    "sbx": "6",
+                    "mc": "6",
+                    "lx": 10,
+                    "sbfs": 0,
+                    "sbjglx": 0,
+                    "dx": 1,
+                    "klx": 0,
+                    "stfs": 5.0,
+                    "stda": "D",
+                    "zxs": [
+                        {
+                            "sbx": "6",
+                            "xh": 1,
+                            "hs": 1,
+                            "ls": 4,
+                            "hlys": "A,B,C,D",
+                            "zbs": "328,643,25,11;361,643,25,11;393,643,25,11;425,643,25,11",
+                            "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                            "ym": 1
+                        }
+                    ],
+                    "maxd": "0",
+                    "dxmbd": "0",
+                    "dxotherd": "0",
+                    "stfsjgf": 1.0,
+                    "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                    "ym": 1
+                },
+                {
+                    "sbx": "7",
+                    "mc": "7",
+                    "lx": 10,
+                    "sbfs": 0,
+                    "sbjglx": 0,
+                    "dx": 1,
+                    "klx": 0,
+                    "stfs": 5.0,
+                    "stda": "C",
+                    "zxs": [
+                        {
+                            "sbx": "7",
+                            "xh": 1,
+                            "hs": 1,
+                            "ls": 4,
+                            "hlys": "A,B,C,D",
+                            "zbs": "328,669,25,11;361,669,25,11;393,669,25,11;425,669,25,11",
+                            "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                            "ym": 1
+                        }
+                    ],
+                    "maxd": "0",
+                    "dxmbd": "0",
+                    "dxotherd": "0",
+                    "stfsjgf": 1.0,
+                    "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                    "ym": 1
+                },
+                {
+                    "sbx": "8",
+                    "mc": "8",
+                    "lx": 10,
+                    "sbfs": 0,
+                    "sbjglx": 0,
+                    "dx": 1,
+                    "klx": 0,
+                    "stfs": 5.0,
+                    "stda": "A",
+                    "zxs": [
+                        {
+                            "sbx": "8",
+                            "xh": 1,
+                            "hs": 1,
+                            "ls": 4,
+                            "hlys": "A,B,C,D",
+                            "zbs": "328,695,25,11;361,695,25,11;393,695,25,11;425,695,25,11",
+                            "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                            "ym": 1
+                        }
+                    ],
+                    "maxd": "0",
+                    "dxmbd": "0",
+                    "dxotherd": "0",
+                    "stfsjgf": 1.0,
+                    "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                    "ym": 1
+                },
+                {
+                    "sbx": "9",
+                    "mc": "9",
+                    "lx": 10,
+                    "sbfs": 0,
+                    "sbjglx": 0,
+                    "dx": 0,
+                    "klx": 0,
+                    "stfs": 6.0,
+                    "stda": "B=3.0,D=3,BD=6",
+                    "zxs": [
+                        {
+                            "sbx": "9",
+                            "xh": 1,
+                            "hs": 1,
+                            "ls": 4,
+                            "hlys": "A,B,C,D",
+                            "zbs": "499,616,25,11;531,616,25,11;564,616,25,11;597,616,25,11",
+                            "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                            "ym": 1
+                        }
+                    ],
+                    "maxd": "0",
+                    "dxmbd": "0",
+                    "dxotherd": "0",
+                    "stfsjgf": 1.0,
+                    "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                    "ym": 1
+                },
+                {
+                    "sbx": "10",
+                    "mc": "10",
+                    "lx": 10,
+                    "sbfs": 0,
+                    "sbjglx": 0,
+                    "dx": 0,
+                    "klx": 0,
+                    "stfs": 6.0,
+                    "stda": "B=2.0,C=2,D=2,BC=4,BD=4,CD=4,BCD=6",
+                    "zxs": [
+                        {
+                            "sbx": "10",
+                            "xh": 1,
+                            "hs": 1,
+                            "ls": 4,
+                            "hlys": "A,B,C,D",
+                            "zbs": "499,642,25,11;531,642,25,11;564,642,25,11;597,642,25,11",
+                            "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                            "ym": 1
+                        }
+                    ],
+                    "maxd": "0",
+                    "dxmbd": "0",
+                    "dxotherd": "0",
+                    "stfsjgf": 1.0,
+                    "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                    "ym": 1
+                },
+                {
+                    "sbx": "11",
+                    "mc": "11",
+                    "lx": 10,
+                    "sbfs": 0,
+                    "sbjglx": 0,
+                    "dx": 0,
+                    "klx": 0,
+                    "stfs": 6.0,
+                    "stda": "A=2.0,B=2,D=2,AB=4,AD=4,BD=4,ABD=6",
+                    "zxs": [
+                        {
+                            "sbx": "11",
+                            "xh": 1,
+                            "hs": 1,
+                            "ls": 4,
+                            "hlys": "A,B,C,D",
+                            "zbs": "499,668,25,11;531,668,25,11;564,668,25,11;597,668,25,11",
+                            "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                            "ym": 1
+                        }
+                    ],
+                    "maxd": "0",
+                    "dxmbd": "0",
+                    "dxotherd": "0",
+                    "stfsjgf": 1.0,
+                    "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                    "ym": 1
+                }
+            ]
+        },
+        "dtcqks": [
+            {
+                "dth": 12,
+                "mc": "填空",
+                "fs": 15.0,
+                "jgf": 1.0,
+                "sc": 0,
+                "cqks": 1,
+                "cqkmx": "1,100,759,664,201",
+                "xts": [
+                    {
+                        "xth": 1001,
+                        "gfms": "0",
+                        "dth": 12,
+                        "mc": "填空",
+                        "fs": 15.0,
+                        "jgf": 1.0,
+                        "sc": 0,
+                        "cqks": 1,
+                        "cqkmx": "1,105,764,654,188",
+                        "lx": 0,
+                        "pxh": 1,
+                        "iszw": 0,
+                        "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                        "ym": 0
+                    }
+                ],
+                "lx": 0,
+                "pxh": 1,
+                "iszw": 0,
+                "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                "ym": 0
+            },
+            {
+                "dth": 15,
+                "mc": "15",
+                "fs": 13.0,
+                "jgf": 1.0,
+                "sc": 0,
+                "cqks": 1,
+                "cqkmx": "1,788,153,674,1287",
+                "xts": [
+                    {
+                        "xth": 1004,
+                        "gfms": "0",
+                        "dth": 15,
+                        "mc": "15",
+                        "fs": 13.0,
+                        "jgf": 1.0,
+                        "sc": 0,
+                        "cqks": 1,
+                        "cqkmx": "1,793,158,664,1277",
+                        "lx": 0,
+                        "pxh": 2,
+                        "iszw": 0,
+                        "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                        "ym": 0
+                    }
+                ],
+                "lx": 0,
+                "pxh": 2,
+                "iszw": 0,
+                "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                "ym": 0
+            },
+            {
+                "dth": 16,
+                "mc": "16",
+                "fs": 15.0,
+                "jgf": 1.0,
+                "sc": 0,
+                "cqks": 1,
+                "cqkmx": "1,1486,107,675,1330",
+                "xts": [
+                    {
+                        "xth": 1005,
+                        "gfms": "0",
+                        "dth": 16,
+                        "mc": "16",
+                        "fs": 15.0,
+                        "jgf": 1.0,
+                        "sc": 0,
+                        "cqks": 1,
+                        "cqkmx": "1,1491,112,665,1320",
+                        "lx": 0,
+                        "pxh": 3,
+                        "iszw": 0,
+                        "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                        "ym": 0
+                    }
+                ],
+                "lx": 0,
+                "pxh": 3,
+                "iszw": 0,
+                "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                "ym": 0
+            },
+            {
+                "dth": 17,
+                "mc": "17",
+                "fs": 15.0,
+                "jgf": 1.0,
+                "sc": 0,
+                "cqks": 1,
+                "cqkmx": "2,103,114,671,1351",
+                "xts": [
+                    {
+                        "xth": 1006,
+                        "gfms": "0",
+                        "dth": 17,
+                        "mc": "17",
+                        "fs": 15.0,
+                        "jgf": 1.0,
+                        "sc": 0,
+                        "cqks": 1,
+                        "cqkmx": "2,108,119,661,1341",
+                        "lx": 0,
+                        "pxh": 4,
+                        "iszw": 0,
+                        "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                        "ym": 0
+                    }
+                ],
+                "lx": 0,
+                "pxh": 4,
+                "iszw": 0,
+                "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                "ym": 0
+            },
+            {
+                "dth": 18,
+                "mc": "18",
+                "fs": 17.0,
+                "jgf": 1.0,
+                "sc": 0,
+                "cqks": 1,
+                "cqkmx": "2,802,116,668,1351",
+                "xts": [
+                    {
+                        "xth": 1007,
+                        "gfms": "0",
+                        "dth": 18,
+                        "mc": "18",
+                        "fs": 17.0,
+                        "jgf": 1.0,
+                        "sc": 0,
+                        "cqks": 1,
+                        "cqkmx": "2,807,121,658,1341",
+                        "lx": 0,
+                        "pxh": 5,
+                        "iszw": 0,
+                        "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                        "ym": 0
+                    }
+                ],
+                "lx": 0,
+                "pxh": 5,
+                "iszw": 0,
+                "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                "ym": 0
+            },
+            {
+                "dth": 19,
+                "mc": "19",
+                "fs": 17.0,
+                "jgf": 1.0,
+                "sc": 0,
+                "cqks": 1,
+                "cqkmx": "2,1500,120,663,1344",
+                "xts": [
+                    {
+                        "xth": 1008,
+                        "gfms": "0",
+                        "dth": 19,
+                        "mc": "19",
+                        "fs": 17.0,
+                        "jgf": 1.0,
+                        "sc": 0,
+                        "cqks": 1,
+                        "cqkmx": "2,1505,125,653,1334",
+                        "lx": 0,
+                        "pxh": 6,
+                        "iszw": 0,
+                        "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                        "ym": 0
+                    }
+                ],
+                "lx": 0,
+                "pxh": 6,
+                "iszw": 0,
+                "mbid": "0ec3d48e7b9e4dcf9fe1991c2f3ae6a9",
+                "ym": 0
+            }
+        ],
+        "pzs": []
+    }
+}

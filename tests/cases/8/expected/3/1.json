@@ -58,19 +58,13 @@
     {
       "question": 6,
       "name": "6",
-      "also_marked": [
-        "C",
-        "A",
-        "D"
-      ],
-      "reason": "Multiple",
+      "reason": "Faint",
       "needs_review": true,
-      "confidence": 0.55
+      "confidence": 0.99
     },
     {
       "question": 7,
       "name": "7",
-      "selected": "B",
       "also_marked": [
         "A",
         "C",
@@ -78,7 +72,7 @@
       ],
       "reason": "Multiple",
       "needs_review": true,
-      "confidence": 0.6
+      "confidence": 0.57
     },
     {
       "question": 8,
@@ -90,19 +84,19 @@
       ],
       "reason": "Multiple",
       "needs_review": true,
-      "confidence": 0.47
+      "confidence": 0.48
     },
     {
       "question": 9,
       "name": "9",
       "also_marked": [
-        "A",
         "D",
+        "A",
         "C"
       ],
       "reason": "Multiple",
       "needs_review": true,
-      "confidence": 0.47
+      "confidence": 0.55
     },
     {
       "question": 10,
@@ -114,7 +108,7 @@
       ],
       "reason": "Multiple",
       "needs_review": true,
-      "confidence": 0.5
+      "confidence": 0.47
     },
     {
       "question": 11,
@@ -397,25 +391,25 @@
       "question": 61,
       "name": "61",
       "also_marked": [
-        "B",
+        "D",
         "C",
         "A"
       ],
       "reason": "Multiple",
       "needs_review": true,
-      "confidence": 0.48
+      "confidence": 0.46
     },
     {
       "question": 62,
       "name": "62",
       "also_marked": [
         "A",
-        "B",
-        "D"
+        "D",
+        "B"
       ],
       "reason": "Multiple",
       "needs_review": true,
-      "confidence": 0.51
+      "confidence": 0.57
     },
     {
       "question": 63,
@@ -427,19 +421,19 @@
       ],
       "reason": "Multiple",
       "needs_review": true,
-      "confidence": 0.55
+      "confidence": 0.52
     },
     {
       "question": 64,
       "name": "64",
       "also_marked": [
         "D",
-        "C",
+        "B",
         "A"
       ],
       "reason": "Multiple",
       "needs_review": true,
-      "confidence": 0.45
+      "confidence": 0.47
     },
     {
       "question": 65,
@@ -451,9 +445,9 @@
       ],
       "reason": "Multiple",
       "needs_review": true,
-      "confidence": 0.49
+      "confidence": 0.48
     }
   ],
   "review_count": 52,
-  "overlay": "00011cae:eb48a12852832656"
+  "overlay": "00011a64:f804af8ce4afd07a"
 }
