@@ -1,0 +1,277 @@
+{
+  "page": 0,
+  "template_id": "6db432f7858c4d2a88bc48becb62acaa",
+  "registration": {
+    "mode": "CornerRegistered",
+    "max_residual": 0.0,
+    "rotation_deg": 0.04,
+    "scale_x": 1.002,
+    "scale_y": 1.001
+  },
+  "page_number": {
+    "name": "PNO",
+    "selected": "1",
+    "needs_review": false,
+    "confidence": 0.82
+  },
+  "candidate_number": {
+    "value": "1107181453",
+    "digits": [
+      "1",
+      "1",
+      "0",
+      "7",
+      "1",
+      "8",
+      "1",
+      "4",
+      "5",
+      "3"
+    ],
+    "needs_review": false
+  },
+  "absent": true,
+  "selections": [
+    {
+      "question": 31,
+      "name": "S#31",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.32
+    },
+    {
+      "question": 32,
+      "name": "S#32",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.26
+    },
+    {
+      "question": 33,
+      "name": "S#33",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 34,
+      "name": "S#34",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.38
+    },
+    {
+      "question": 35,
+      "name": "S#35",
+      "reason": "NearBlank",
+      "needs_review": true,
+      "confidence": 0.04
+    },
+    {
+      "question": 36,
+      "name": "S#36",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 37,
+      "name": "S#37",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 38,
+      "name": "S#38",
+      "reason": "NearBlank",
+      "needs_review": true,
+      "confidence": 0.36
+    },
+    {
+      "question": 39,
+      "name": "S#39",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.32
+    },
+    {
+      "question": 40,
+      "name": "S#40",
+      "also_marked": [
+        "A",
+        "C"
+      ],
+      "reason": "Multiple",
+      "needs_review": true,
+      "confidence": 0.5
+    },
+    {
+      "question": 41,
+      "name": "S#41",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.57
+    },
+    {
+      "question": 42,
+      "name": "S#42",
+      "reason": "NearBlank",
+      "needs_review": true,
+      "confidence": 0.36
+    },
+    {
+      "question": 43,
+      "name": "S#43",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 44,
+      "name": "S#44",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 45,
+      "name": "S#45",
+      "needs_review": false,
+      "confidence": 0.68
+    },
+    {
+      "question": 46,
+      "name": "S#46",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.89
+    },
+    {
+      "question": 47,
+      "name": "S#47",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.77
+    },
+    {
+      "question": 48,
+      "name": "S#48",
+      "needs_review": false,
+      "confidence": 0.68
+    },
+    {
+      "question": 49,
+      "name": "S#49",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.38
+    },
+    {
+      "question": 50,
+      "name": "S#50",
+      "needs_review": false,
+      "confidence": 0.68
+    },
+    {
+      "question": 51,
+      "name": "S#51",
+      "reason": "NearBlank",
+      "needs_review": true,
+      "confidence": 0.36
+    },
+    {
+      "question": 52,
+      "name": "S#52",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.45
+    },
+    {
+      "question": 53,
+      "name": "S#53",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 54,
+      "name": "S#54",
+      "needs_review": false,
+      "confidence": 0.68
+    },
+    {
+      "question": 55,
+      "name": "S#55",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.32
+    },
+    {
+      "question": 56,
+      "name": "S#56",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.51
+    },
+    {
+      "question": 57,
+      "name": "S#57",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.57
+    },
+    {
+      "question": 58,
+      "name": "S#58",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.32
+    },
+    {
+      "question": 59,
+      "name": "S#59",
+      "reason": "NearBlank",
+      "needs_review": true,
+      "confidence": 0.04
+    },
+    {
+      "question": 60,
+      "name": "S#60",
+      "reason": "NearBlank",
+      "needs_review": true,
+      "confidence": 0.04
+    },
+    {
+      "question": 61,
+      "name": "S#61",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.77
+    },
+    {
+      "question": 62,
+      "name": "S#62",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.7
+    },
+    {
+      "question": 63,
+      "name": "S#63",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.26
+    },
+    {
+      "question": 64,
+      "name": "S#64",
+      "reason": "NearBlank",
+      "needs_review": true,
+      "confidence": 0.36
+    },
+    {
+      "question": 65,
+      "name": "S#65",
+      "reason": "NearBlank",
+      "needs_review": true,
+      "confidence": 0.36
+    }
+  ],
+  "review_count": 25,
+  "overlay": "00008a80:61dbc5d4ba85178e"
+}

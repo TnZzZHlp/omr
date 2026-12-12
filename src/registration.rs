@@ -42,7 +42,8 @@ use rayon::prelude::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlignmentMode {
-    /// All four corner marks were found and fitted.
+    /// Corner marks (all four, or three when a corner is obscured) were found
+    /// and fitted.
     CornerRegistered,
     /// No (or too few) corner marks; the readings were aligned on the printed
     /// content of the answer blocks themselves.
@@ -532,10 +533,10 @@ fn register_by_marks_from(
     // the marks are re-located from the fit before the fit is accepted.
     let mut refined = found;
     for _ in 0..2 {
-        let probe = fit_consistent(&corners, &refined).ok()?;
+        let probe = fit_consistent(&corners, &mut refined).ok()?;
         refined = refine_from(scan, &corners, &probe, &refined, options);
     }
-    let best = fit_consistent(&corners, &refined).ok()?;
+    let best = fit_consistent(&corners, &mut refined).ok()?;
     // A fit that disagrees with the content offset by more than a couple of
     // marks has latched onto blobs the printed grid does not explain.
     let origin = Point::new(0.0, 0.0);
@@ -547,7 +548,7 @@ fn register_by_marks_from(
     if drift > (mark * best.scale * 2.0).max(40.0) {
         return None;
     }
-    finish_from(corners, refined, best).ok()
+    finish_from(&corners, best).ok()
 }
 
 /// One corner mark, in template space, with everything the searches need.
@@ -658,6 +659,31 @@ struct Coherent {
     transform: Homography,
     /// Scale of the fit, in scan pixels per template unit.
     scale: f64,
+    template_points: Vec<Point>,
+    image_points: Vec<Point>,
+    misfit: f64,
+}
+
+fn fit_three(
+    src: &[Point],
+    dst: &[Point],
+    missing: Option<Point>,
+    similarity: &Homography,
+) -> Result<Homography> {
+    let affine = Homography::fit_affine(src, dst)?;
+    let Some(point) = missing else {
+        return Ok(affine);
+    };
+    let extrapolated = affine.apply(point);
+    let constrained = similarity.apply(point);
+    let estimate = Point::new(
+        (extrapolated.x + constrained.x) / 2.0,
+        (extrapolated.y + constrained.y) / 2.0,
+    );
+    Homography::fit(
+        &[src[0], src[1], src[2], point],
+        &[dst[0], dst[1], dst[2], estimate],
+    )
 }
 
 /// Fits the located marks, dropping detections the fit cannot explain.
@@ -669,53 +695,52 @@ struct Coherent {
 /// the marks that agree instead of splitting the difference. Three agreeing
 /// marks are enough for an affine fit, which is what is left when a fold hides
 /// a corner.
-fn fit_consistent(corners: &[Corner], points: &[Option<Point>]) -> Result<Coherent> {
-    let mut active: Vec<usize> = (0..corners.len())
-        .filter(|i| points[*i].is_some())
-        .collect();
-    if active.len() < 3 {
-        return Err(Error::Registration(
-            "fewer than three corner marks were found".into(),
-        ));
-    }
+fn fit_consistent(corners: &[Corner], points: &mut [Option<Point>]) -> Result<Coherent> {
     loop {
-        let src: Vec<Point> = active.iter().map(|i| corners[*i].point).collect();
-        let dst: Vec<Point> = active.iter().filter_map(|i| points[*i]).collect();
-        let transform = if active.len() >= 4 {
-            Homography::fit(&src, &dst)?
-        } else {
-            Homography::fit_affine(&src, &dst)?
-        };
-        // A detection further from the prediction than this is not the mark. A
-        // real mark lands within a pixel or two of where the others put it, while
-        // a fold's shadow or a piece of handwriting sits a mark's width away;
-        // three agreeing marks are the evidence, so the tolerance is tight.
-        let size = active
+        let (src, dst): (Vec<_>, Vec<_>) = corners
             .iter()
-            .map(|i| corners[*i].size)
-            .fold(0.0f64, f64::max)
-            * coarse_scale(&transform);
-        let allowed = (size * 0.5).max(8.0);
-        let mut worst: Option<(f64, usize)> = None;
-        for index in &active {
-            let error = transform
-                .apply(corners[*index].point)
-                .distance(points[*index].expect("active marks were located"));
-            if worst.map_or(true, |w| error > w.0) {
-                worst = Some((error, *index));
-            }
+            .zip(points.iter())
+            .filter_map(|(corner, hit)| hit.map(|p| (corner.point, p)))
+            .unzip();
+        if src.len() < 3 {
+            return Err(Error::Registration(
+                "fewer than three corner marks were found".into(),
+            ));
         }
-        match worst {
-            Some((error, index)) if error > allowed && active.len() > 3 => {
-                active.retain(|i| *i != index);
+        let similarity = Homography::fit_similarity(&src, &dst)?;
+        let (index, misfit) = corners
+            .iter()
+            .zip(points.iter())
+            .enumerate()
+            .filter_map(|(i, (corner, hit))| {
+                Some((i, similarity.apply(corner.point).distance((*hit)?)))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("at least three marks were found");
+        let transform = if src.len() == 3 {
+            let missing = points
+                .iter()
+                .position(Option::is_none)
+                .filter(|_| corners.len() == 4)
+                .map(|i| corners[i].point);
+            fit_three(&src, &dst, missing, &similarity)?
+        } else {
+            let corner = &corners[index];
+            let width = corner.window.map_or(corner.size, Rect::width);
+            let size = width.max(corner.size) * coarse_scale(&similarity);
+            if misfit > (0.3 * size).max(8.0) {
+                points[index] = None;
+                continue;
             }
-            _ => {
-                return Ok(Coherent {
-                    transform,
-                    scale: coarse_scale(&transform),
-                });
-            }
-        }
+            Homography::fit(&src, &dst)?
+        };
+        return Ok(Coherent {
+            transform,
+            scale: coarse_scale(&transform),
+            template_points: src,
+            image_points: dst,
+            misfit,
+        });
     }
 }
 
@@ -756,15 +781,21 @@ fn on_ink(
 /// Mean darkness of the `size` square around `point`, on a 0..255 scale.
 fn mark_ink(scan: &Gray, point: Point, size: f64) -> f64 {
     let half = (size * 0.4).round().max(1.0) as isize;
-    let mut sum = 0u32;
-    let mut count = 0u32;
-    for y in (point.y as isize - half)..=(point.y as isize + half) {
-        for x in (point.x as isize - half)..=(point.x as isize + half) {
-            sum += 255 - u32::from(scan.get_signed(x, y));
-            count += 1;
-        }
-    }
-    f64::from(sum) / f64::from(count.max(1))
+    mean_darkness(scan, point.x as isize, point.y as isize, half)
+}
+
+fn has_paper_border(scan: &Gray, point: Point, size: f64, min_darkness: f64) -> bool {
+    let sides = [
+        Point::new(point.x - size, point.y),
+        Point::new(point.x + size, point.y),
+        Point::new(point.x, point.y - size),
+        Point::new(point.x, point.y + size),
+    ];
+    sides
+        .iter()
+        .filter(|&&side| mark_ink(scan, side, size) < min_darkness)
+        .count()
+        >= 3
 }
 
 /// Registers using the corner marks.
@@ -824,17 +855,40 @@ fn register_by_marks(page: &Page, scan: &Gray, options: DetectOptions) -> Result
     } else {
         error = None;
     }
-    let first = attempt;
-    if error.is_some() {
-        return Err(error.expect("checked above"));
+    if let Some(error) = error {
+        return Err(error);
     }
 
     // Second pass: from the prediction of the marks that agree, every mark gets
     // one more chance at a tight search radius.
-    let coherent = fit_consistent(&corners, &first)?;
-    let refined = refine_from(scan, &corners, &coherent, &first, options);
-    let best = fit_consistent(&corners, &refined)?;
-    finish_from(corners, refined, best)
+    let coherent = fit_consistent(&corners, &mut attempt)?;
+    let mut refined = refine_from(scan, &corners, &coherent, &attempt, options);
+    let best = fit_consistent(&corners, &mut refined)?;
+    finish_from(&corners, best)
+}
+
+fn darkness_step(size: f64) -> usize {
+    (size / 3.0).round().max(2.0) as usize
+}
+
+fn refine_by_stamp(
+    scan: &Gray,
+    predicted: Point,
+    size: f64,
+    patch: &Gray2,
+    options: DetectOptions,
+) -> Option<Point> {
+    let local = DetectOptions {
+        search_radius: 1.0,
+        ..options
+    };
+    let center = locate_by_patch(scan, predicted, size, patch, local)?;
+    let shift = predicted.distance(center);
+    let half_step = darkness_step(size) as f64 / 2.0;
+    (shift > half_step
+        && shift <= size / 2.0
+        && has_paper_border(scan, center, size, options.min_mark_darkness))
+    .then_some(center)
 }
 
 /// Second pass: re-locates every mark from the prediction of the marks that
@@ -849,13 +903,24 @@ fn refine_from(
 ) -> Vec<Option<Point>> {
     let mut search = DarknessSearch::new();
     let mut refined: Vec<Option<Point>> = Vec::with_capacity(corners.len());
+    let three_marks = coherent.image_points.len() == 3;
     for (index, corner) in corners.iter().enumerate() {
         let predicted = coherent.transform.apply(corner.point);
-        let allowed = (corner.size * coherent.scale * 1.5).max(20.0);
+        let size = corner.size * coherent.scale;
+        if three_marks && first[index].is_some() {
+            if let Some(center) = corner
+                .patch
+                .and_then(|patch| refine_by_stamp(scan, predicted, size, patch, options))
+            {
+                refined.push(Some(center));
+                continue;
+            }
+        }
+        let allowed = (size * 1.5).max(20.0);
         let hit = locate_mark(
             scan,
             predicted,
-            corner.size * coherent.scale,
+            size,
             corner.patch,
             corner.window_at(&coherent.transform),
             options,
@@ -871,20 +936,9 @@ fn refine_from(
 
 /// Builds the final `Registration` from a fitted set of corner marks, refusing a
 /// fit that does not describe a page of this template.
-fn finish_from(
-    corners: Vec<Corner>,
-    refined: Vec<Option<Point>>,
-    best: Coherent,
-) -> Result<Registration> {
+fn finish_from(corners: &[Corner], best: Coherent) -> Result<Registration> {
     let mark = corners.iter().map(|c| c.size).fold(0.0f64, f64::max);
-    let used: Vec<usize> = (0..corners.len())
-        .filter(|i| refined[*i].is_some())
-        .collect();
-    let registration = finish(
-        best.transform,
-        used.iter().map(|i| corners[*i].point).collect(),
-        used.iter().filter_map(|i| refined[*i]).collect(),
-    )?;
+    let registration = finish(best.transform, best.template_points, best.image_points)?;
     if registration.is_implausible(mark * best.scale) {
         return Err(Error::Registration(format!(
             "the corner marks do not describe a page of this template: {} px error at scale {:.2}",
@@ -895,24 +949,12 @@ fn finish_from(
     // residual cannot tell a real mark from a fold's shadow. A similarity fit has
     // four parameters for those four points, and a shadow that the page's own
     // geometry does not predict shows up as a misfit here.
-    let template_points: Vec<Point> = used.iter().map(|i| corners[*i].point).collect();
-    let image_points: Vec<Point> = used.iter().filter_map(|i| refined[*i]).collect();
-    let similarity = Homography::fit_similarity(&template_points, &image_points)?;
-    let misfit = template_points
-        .iter()
-        .zip(&image_points)
-        .map(|(src, dst)| similarity.apply(*src).distance(*dst))
-        .fold(0.0f64, f64::max);
+    let misfit = best.misfit;
     if misfit > (mark * best.scale * 0.5).max(10.0) {
         return Err(Error::Registration(format!(
             "the corner marks do not agree on one similarity: {misfit:.1} px off"
         )));
     }
-    // The last word belongs to the printed content. Four solid blobs at the
-    // corners of the sheet can sit exactly where four marks would, but the answer
-    // grid only lines up if the transform is right, so a transform that puts the
-    // cells on the paper between the brackets is refused and the content
-    // alignment takes over.
     Ok(registration)
 }
 
@@ -1346,7 +1388,9 @@ fn locate_mark(
     };
     if let Some(dark) = hit {
         let tolerance = (size * 1.5).max(20.0);
-        if dark.distance(expected) <= tolerance {
+        if dark.distance(expected) <= tolerance
+            && has_paper_border(scan, dark, size, options.min_mark_darkness)
+        {
             return Some(dark);
         }
         // The darkest window is a different blob of ink; keep going.
@@ -1356,7 +1400,9 @@ fn locate_mark(
     // A stamp that matches best far from where the template says has matched
     // handwriting rather than the mark.
     let tolerance = (size * 1.5).max(20.0);
-    if hit.distance(expected) > tolerance * 2.0 {
+    if hit.distance(expected) > tolerance * 2.0
+        || !has_paper_border(scan, hit, size, options.min_mark_darkness)
+    {
         return None;
     }
     Some(hit)
@@ -1376,37 +1422,28 @@ fn darkness_mark(
 ) -> Option<Point> {
     let size = size.max(4.0);
     let radius = size * options.search_radius.max(1.0);
-    let x0 = (expected.x - radius).floor().max(0.0) as usize;
-    let y0 = (expected.y - radius).floor().max(0.0) as usize;
-    let x1 = ((expected.x + radius).ceil() as usize).min(scan.width().saturating_sub(1));
-    let y1 = ((expected.y + radius).ceil() as usize).min(scan.height().saturating_sub(1));
-    darkest_window(scan, x0, y0, x1, y1, size, options, search)
-        .filter(|(darkness, _, _)| *darkness >= options.min_mark_darkness)
-        .map(|(_, cx, cy)| {
-            refine_center(
-                scan,
-                cx as isize,
-                cy as isize,
-                (size * options.window_ratio.max(0.2) / 2.0)
-                    .round()
-                    .max(1.0) as isize,
-                options,
-            )
-        })
+    let bounds = Rect::new(
+        expected.x - radius,
+        expected.y - radius,
+        expected.x + radius,
+        expected.y + radius,
+    );
+    darkness_mark_in_bounds(scan, bounds, size, options, search)
 }
 
 /// The darkest sampling window inside the box `(x0,y0)..(x1,y1)`, returning
 /// `(darkness, x, y)` of the winner.
 fn darkest_window(
     scan: &Gray,
-    x0: usize,
-    y0: usize,
-    x1: usize,
-    y1: usize,
+    bounds: Rect,
     size: f64,
     options: DetectOptions,
     search: &mut DarknessSearch,
 ) -> Option<(f64, usize, usize)> {
+    let x0 = bounds.x0.floor().max(0.0) as usize;
+    let y0 = bounds.y0.floor().max(0.0) as usize;
+    let x1 = (bounds.x1.ceil() as usize).min(scan.width().saturating_sub(1));
+    let y1 = (bounds.y1.ceil() as usize).min(scan.height().saturating_sub(1));
     if x0 > x1 || y0 > y1 {
         return None;
     }
@@ -1419,7 +1456,7 @@ fn darkest_window(
     // and on a cropped scan that edge is often the dark page border, which would
     // win over the real mark. Centres are therefore kept fully inside.
     let margin = window as usize + 1;
-    let step = (size / 3.0).round().max(2.0) as usize;
+    let step = darkness_step(size);
     let grid_cols = (x1 - x0).max(1) / step + 1;
     let grid_rows = (y1 - y0).max(1) / step + 1;
     let grid_cost = grid_cols as u64 * grid_rows as u64 * (2 * window + 1).pow(2) as u64;
@@ -1449,11 +1486,7 @@ fn darkness_mark_in_bounds(
     options: DetectOptions,
     search: &mut DarknessSearch,
 ) -> Option<Point> {
-    let x0 = bounds.x0.floor().max(0.0) as usize;
-    let y0 = bounds.y0.floor().max(0.0) as usize;
-    let x1 = (bounds.x1.ceil() as usize).min(scan.width().saturating_sub(1));
-    let y1 = (bounds.y1.ceil() as usize).min(scan.height().saturating_sub(1));
-    let (darkness, cx, cy) = darkest_window(scan, x0, y0, x1, y1, size, options, search)?;
+    let (darkness, cx, cy) = darkest_window(scan, bounds, size, options, search)?;
     if darkness < options.min_mark_darkness {
         return None;
     }

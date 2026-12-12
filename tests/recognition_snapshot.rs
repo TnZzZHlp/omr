@@ -244,6 +244,30 @@ fn upside_down_scan_preserves_reading_and_maps_to_original_coordinates() {
 }
 
 #[test]
+fn obscured_corner_preserves_selections() {
+    let suite = cases_root().join("3");
+    let template = Template::open(template_of(&suite)).unwrap();
+    let scan = Gray::open(suite.join("data/1/1.jpg")).unwrap();
+    let mut pixels = scan.pixels().to_vec();
+    for row in pixels.chunks_exact_mut(scan.width()).rev().take(200) {
+        row[scan.width() - 200..].fill(0);
+    }
+    let obscured = Gray::new(scan.width(), scan.height(), pixels).unwrap();
+    let actual = omr::register_scan(&template, 0, &obscured, None, Options::default()).unwrap();
+    let expected = Snapshot::load(&suite.join("expected/1/1.json")).unwrap();
+    assert_eq!(
+        actual.registration.mode,
+        omr::AlignmentMode::CornerRegistered
+    );
+    assert_eq!(actual.registration.corners.len(), 3);
+    assert_eq!(actual.selections.len(), expected.selections.len());
+    for (read, stored) in actual.selections.iter().zip(&expected.selections) {
+        assert_eq!(read.selected, stored.selected, "{}", stored.name);
+        assert_eq!(read.needs_review, stored.needs_review, "{}", stored.name);
+    }
+}
+
+#[test]
 fn every_scan_matches_its_snapshot() {
     let mut checked = 0;
     for (suite, template, scans) in suites() {

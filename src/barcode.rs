@@ -281,7 +281,7 @@ pub fn decode_block_with_mode(
                 if let Some(code39) = code39::decode(&chunk) {
                     if best
                         .as_ref()
-                        .is_none_or(|b| !b.check_ok || code39.width_error < b.width_error)
+                        .map_or(true, |b| !b.check_ok || code39.width_error < b.width_error)
                     {
                         best = Some(code39);
                     }
@@ -289,7 +289,7 @@ pub fn decode_block_with_mode(
                 if candidate.error.is_none()
                     && best
                         .as_ref()
-                        .is_none_or(|b| !b.check_ok && candidate.width_error < b.width_error)
+                        .map_or(true, |b| !b.check_ok && candidate.width_error < b.width_error)
                 {
                     best = Some(candidate);
                 }
@@ -506,7 +506,7 @@ fn decode_elements(chunks: &[Vec<f64>]) -> BarcodeResult {
                     .fold(0.0f64, f64::max)
                     / module;
                 let decoded = decode_symbols(&quantized, error);
-                if best.as_ref().is_none_or(|current| {
+                if best.as_ref().map_or(true, |current| {
                     (decoded.check_ok && !current.check_ok)
                         || (decoded.check_ok == current.check_ok
                             && decoded.width_error < current.width_error)

@@ -19,7 +19,7 @@ pub(super) fn decode(widths: &[f64]) -> Option<BarcodeResult> {
             if let Some(candidate) = decode_exact(slice) {
                 if best
                     .as_ref()
-                    .is_none_or(|prev| candidate.width_error < prev.width_error)
+                    .map_or(true, |prev| candidate.width_error < prev.width_error)
                 {
                     best = Some(candidate);
                 }
