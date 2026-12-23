@@ -733,6 +733,11 @@ fn measure_against_shifted(
 /// Measures a single cell on its own.
 fn measure_solo(patch: &Patch, options: MeasureOptions) -> CellMeasure {
     let paper = patch.values.iter().copied().fold(0.0f32, f32::max);
+    measure_patch_with_paper(patch, paper, options)
+}
+
+/// Measures a single cell against an explicit paper reference level.
+fn measure_patch_with_paper(patch: &Patch, paper: f32, options: MeasureOptions) -> CellMeasure {
     let cutoff = paper - options.ink_margin as f32;
     let len = patch.values.len();
     let total = len.max(1) as f64;
@@ -766,6 +771,27 @@ fn measure_solo(patch: &Patch, options: MeasureOptions) -> CellMeasure {
         solid: solid.iter().filter(|v| **v).count() as f64 / total,
         mean_level: patch.mean(),
     }
+}
+
+/// Crops `patch` inward by `inset` fraction on every side while keeping at
+/// least `min_dim` pixels along each axis.
+fn inset_patch(patch: &Patch, inset: f64, min_dim: usize) -> Patch {
+    let clamped = inset.clamp(0.0, 0.45);
+    let max_dx = patch.width.saturating_sub(min_dim) / 2;
+    let max_dy = patch.height.saturating_sub(min_dim) / 2;
+    let dx = ((patch.width as f64 * clamped).round().max(0.0) as usize).min(max_dx);
+    let dy = ((patch.height as f64 * clamped).round().max(0.0) as usize).min(max_dy);
+    if dx == 0 && dy == 0 {
+        return patch.clone();
+    }
+    let width = patch.width - 2 * dx;
+    let height = patch.height - 2 * dy;
+    let mut values = Vec::with_capacity(width * height);
+    for y in dy..patch.height - dy {
+        let row = &patch.values[y * patch.width..(y + 1) * patch.width];
+        values.extend_from_slice(&row[dx..patch.width - dx]);
+    }
+    Patch::from_values(values, width, height)
 }
 
 /// Measures a group of sibling blocks against per-position baselines.
@@ -902,6 +928,39 @@ pub fn measure_solo_block(
         .cells
         .iter()
         .map(|cell| measure_solo(&sample_native(scan, transform, cell.rect), options))
+        .collect()
+}
+
+/// Measures the inset interior of every cell in a solo block against a shared
+/// block-level paper reference.
+///
+/// Printed hollow boxes (such as page-number indicators) can carry borders
+/// thick enough to survive erosion on the full cell. Trimming `solo_inset`
+/// from each side removes the borders, while taking the paper level from the
+/// full patches keeps a solidly filled box from using its own dark interior as
+/// paper white.
+pub fn measure_solo_interior_block(
+    scan: &Gray,
+    transform: &Homography,
+    block: &Block,
+    options: MeasureOptions,
+) -> Vec<CellMeasure> {
+    let patches: Vec<Patch> = block
+        .cells
+        .iter()
+        .map(|cell| sample_native(scan, transform, cell.rect))
+        .collect();
+    let paper = patches
+        .iter()
+        .flat_map(|patch| patch.values.iter().copied())
+        .fold(0.0f32, f32::max);
+    let min_dim = options.erode.max(1) + 1;
+    patches
+        .iter()
+        .map(|patch| {
+            let interior = inset_patch(patch, options.solo_inset, min_dim);
+            measure_patch_with_paper(&interior, paper, options)
+        })
         .collect()
 }
 

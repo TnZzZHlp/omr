@@ -386,3 +386,161 @@ fn strict_min_mark_darkness_is_not_silently_relaxed() {
         .is_err()
     );
 }
+
+#[test]
+fn double_marked_page_number_still_triggers_multiple_review() {
+    let suite = cases_root().join("16");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let scan = Gray::open(suite.join("data/1/1.jpg")).expect("scan loads");
+    let baseline = omr::register_scan(&template, 0, &scan, None, Options::default())
+        .expect("baseline registers");
+    let baseline_pno = baseline.page_number.as_ref().expect("page has PNO");
+    assert_eq!(baseline_pno.selected.as_deref(), Some("1"));
+    assert!(!baseline_pno.needs_review);
+
+    let pno_block = template.pages[0]
+        .blocks
+        .iter()
+        .find(|b| b.kind == omr::BlockKind::PageNumber)
+        .expect("template has PNO block");
+    let second_cell = pno_block.cells[1].rect;
+    let corners = [
+        baseline.transform.apply(Point::new(second_cell.x0, second_cell.y0)),
+        baseline.transform.apply(Point::new(second_cell.x1, second_cell.y0)),
+        baseline.transform.apply(Point::new(second_cell.x0, second_cell.y1)),
+        baseline.transform.apply(Point::new(second_cell.x1, second_cell.y1)),
+    ];
+    let min_x = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+    let max_x = corners.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max).ceil().min((scan.width() - 1) as f64) as usize;
+    let min_y = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+    let max_y = corners.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max).ceil().min((scan.height() - 1) as f64) as usize;
+
+    let mut pixels = scan.pixels().to_vec();
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            pixels[y * scan.width() + x] = 0;
+        }
+    }
+    let double_marked = Gray::new(scan.width(), scan.height(), pixels).expect("modified raster");
+    let actual = omr::register_scan(&template, 0, &double_marked, None, Options::default())
+        .expect("double-marked scan registers");
+    let pno = actual.page_number.as_ref().expect("page has PNO");
+    assert!(pno.needs_review, "double-marked PNO must still require review");
+    assert_eq!(pno.reason, Some(omr::fill::ReviewReason::Multiple));
+    assert!(
+        omr::register_scan(&template, 1, &double_marked, None, Options::default()).is_err(),
+        "double-marked front scan must still be rejected against cell-free back page"
+    );
+}
+
+#[test]
+fn case_16_blank_white_page_fails_registration() {
+    let suite = cases_root().join("16");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let blank = Gray::new(1160, 1602, vec![255; 1160 * 1602]).expect("blank raster");
+    assert!(omr::register_scan(&template, 0, &blank, None, Options::default()).is_err());
+    assert!(omr::register_scan(&template, 1, &blank, None, Options::default()).is_err());
+}
+
+#[test]
+fn case_16_wrong_page_is_rejected_in_both_directions() {
+    let suite = cases_root().join("16");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    for sample in ["1", "2", "3"] {
+        let front = Gray::open(suite.join(format!("data/{sample}/1.jpg"))).expect("front loads");
+        let back = Gray::open(suite.join(format!("data/{sample}/2.jpg"))).expect("back loads");
+        assert!(
+            omr::register_scan(&template, 0, &back, None, Options::default()).is_err(),
+            "case 16 sample {sample} back scan should be rejected against page 0 template"
+        );
+        assert!(
+            omr::register_scan(&template, 1, &front, None, Options::default()).is_err(),
+            "case 16 sample {sample} front scan should be rejected against page 1 template"
+        );
+    }
+    let front = Gray::open(suite.join("data/1/1.jpg")).expect("front loads");
+    let rotated_90 = front.rotate_90();
+    let rotated_270 = front.rotate_270();
+    assert!(
+        omr::register_scan(&template, 1, &rotated_90, None, Options::default()).is_err(),
+        "90-degree rotated front scan should be rejected against page 1 template"
+    );
+    assert!(
+        omr::register_scan(&template, 1, &rotated_270, None, Options::default()).is_err(),
+        "270-degree rotated front scan should be rejected against page 1 template"
+    );
+}
+
+#[test]
+fn front_with_obscured_mid_marks_is_rejected_against_back_template() {
+    let suite = cases_root().join("16");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let front = Gray::open(suite.join("data/1/1.jpg")).expect("front loads");
+    let baseline = omr::register_scan(&template, 0, &front, None, Options::default())
+        .expect("baseline front registers");
+
+    // Erase both mid fiducial marks (indices 4 and 5 on page 0).
+    let mut pixels = front.pixels().to_vec();
+    for mark in &template.pages[0].marks[4..] {
+        let rect = mark.found.expect("mid mark has bounding box");
+        let corners = [
+            baseline.transform.apply(Point::new(rect.x0, rect.y0)),
+            baseline.transform.apply(Point::new(rect.x1, rect.y0)),
+            baseline.transform.apply(Point::new(rect.x0, rect.y1)),
+            baseline.transform.apply(Point::new(rect.x1, rect.y1)),
+        ];
+        let min_x = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+        let max_x = corners.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max).ceil().min((front.width() - 1) as f64) as usize;
+        let min_y = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+        let max_y = corners.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max).ceil().min((front.height() - 1) as f64) as usize;
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                pixels[y * front.width() + x] = 255;
+            }
+        }
+    }
+    let obscured_front = Gray::new(front.width(), front.height(), pixels).expect("modified raster");
+    assert!(
+        omr::register_scan(&template, 1, &obscured_front, None, Options::default()).is_err(),
+        "front scan with both mid marks obscured must still be rejected against back template"
+    );
+
+    // Also test a blank-answers front sheet (all 20 choice blocks erased to
+    // paper white) with both mid marks obscured: confident printed PNO plus
+    // clean non-noisy layout must still reject against the cell-free back page.
+    let front3 = Gray::open(suite.join("data/3/1.jpg")).expect("front3 loads");
+    let base3 = omr::register_scan(&template, 0, &front3, None, Options::default())
+        .expect("baseline front3 registers");
+    let mut pixels3 = front3.pixels().to_vec();
+    let blank_rect = |pixels: &mut [u8], rect: omr::Rect| {
+        let corners = [
+            base3.transform.apply(Point::new(rect.x0, rect.y0)),
+            base3.transform.apply(Point::new(rect.x1, rect.y0)),
+            base3.transform.apply(Point::new(rect.x0, rect.y1)),
+            base3.transform.apply(Point::new(rect.x1, rect.y1)),
+        ];
+        let min_x = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+        let max_x = corners.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max).ceil().min((front3.width() - 1) as f64) as usize;
+        let min_y = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+        let max_y = corners.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max).ceil().min((front3.height() - 1) as f64) as usize;
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                pixels[y * front3.width() + x] = 255;
+            }
+        }
+    };
+    for mark in &template.pages[0].marks[4..] {
+        blank_rect(&mut pixels3, mark.found.expect("mid mark has bounding box"));
+    }
+    for block in &template.pages[0].blocks {
+        if block.kind == omr::BlockKind::Question {
+            blank_rect(&mut pixels3, block.area);
+        }
+    }
+    let blank_obscured_front =
+        Gray::new(front3.width(), front3.height(), pixels3).expect("modified raster");
+    assert!(
+        omr::register_scan(&template, 1, &blank_obscured_front, None, Options::default()).is_err(),
+        "unanswered front scan with both mid marks obscured must still be rejected against back template"
+    );
+}

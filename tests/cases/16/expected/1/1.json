@@ -1,0 +1,178 @@
+{
+  "page": 0,
+  "template_id": "cec12f83fa4e4fef96a4525dfe44ec14",
+  "registration": {
+    "mode": "CornerRegistered",
+    "max_residual": 2.8,
+    "rotation_deg": 0.52,
+    "scale_x": 0.949,
+    "scale_y": 0.957
+  },
+  "page_number": {
+    "name": "PNO",
+    "selected": "1",
+    "needs_review": false,
+    "confidence": 1.0
+  },
+  "candidate_number": {
+    "value": "1045200840",
+    "digits": [
+      "1",
+      "0",
+      "4",
+      "5",
+      "2",
+      "0",
+      "0",
+      "8",
+      "4",
+      "0"
+    ],
+    "needs_review": false
+  },
+  "absent": false,
+  "selections": [
+    {
+      "question": 1,
+      "name": "1",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 0.96
+    },
+    {
+      "question": 2,
+      "name": "2",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 0.92
+    },
+    {
+      "question": 3,
+      "name": "3",
+      "selected": "A",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 4,
+      "name": "4",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 0.95
+    },
+    {
+      "question": 5,
+      "name": "5",
+      "selected": "A",
+      "needs_review": false,
+      "confidence": 0.95
+    },
+    {
+      "question": 6,
+      "name": "6",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 0.93
+    },
+    {
+      "question": 7,
+      "name": "7",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.91
+    },
+    {
+      "question": 8,
+      "name": "8",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 0.98
+    },
+    {
+      "question": 9,
+      "name": "9",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 0.95
+    },
+    {
+      "question": 10,
+      "name": "10",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.97
+    },
+    {
+      "question": 11,
+      "name": "11",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 0.9
+    },
+    {
+      "question": 12,
+      "name": "12",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 0.88
+    },
+    {
+      "question": 13,
+      "name": "13",
+      "selected": "A",
+      "needs_review": false,
+      "confidence": 0.95
+    },
+    {
+      "question": 14,
+      "name": "14",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.97
+    },
+    {
+      "question": 15,
+      "name": "15",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.95
+    },
+    {
+      "question": 16,
+      "name": "16",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 0.9
+    },
+    {
+      "question": 17,
+      "name": "17",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 0.96
+    },
+    {
+      "question": 18,
+      "name": "18",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 0.97
+    },
+    {
+      "question": 19,
+      "name": "19",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 0.96
+    },
+    {
+      "question": 20,
+      "name": "20",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 0.93
+    }
+  ],
+  "review_count": 0,
+  "overlay": "00009ebd:5b7c6575a2419ce3"
+}

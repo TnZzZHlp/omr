@@ -229,6 +229,38 @@ pub fn register_scan_with(
     } else {
         registration::register_upright(page, work, registration_options)?
     };
+    if registration.mode == AlignmentMode::CornerRegistered
+        && registration.image_points.len() < page.marks.len()
+    {
+        if let Some(pno_block) = page
+            .blocks
+            .iter()
+            .find(|b| b.kind == BlockKind::PageNumber)
+        {
+            let pno = read_page_number(work, &registration.transform, pno_block, options);
+            let expected_page = (page.index + 1).to_string();
+            let declares_expected = pno_block.cells.iter().any(|c| c.label == expected_page);
+            let wrong_page = !pno.needs_review
+                && declares_expected
+                && pno.selected.as_deref() != Some(expected_page.as_str());
+            if pno.selected.is_none() || wrong_page {
+                return Err(Error::Registration(
+                    "partial corner match does not match this page's printed page number".into(),
+                ));
+            }
+        }
+    }
+    if !registration::has_answer_cells(page) {
+        reject_wrong_empty_page(
+            template,
+            page,
+            work,
+            &registration,
+            options,
+            registration_options,
+            controls.check_back_flip,
+        )?;
+    }
     let transform = &registration.transform;
     let response_transform = if registration.mode == AlignmentMode::CornerRegistered {
         crate::layout::response_transform(page, work, transform)
@@ -247,6 +279,90 @@ pub fn register_scan_with(
     recognition.registration.mode = registration.mode;
     recognition.template_id = template.id.clone();
     Ok(recognition)
+}
+
+/// Rejects a scan registered against a cell-free template page (e.g. a
+/// subjective reverse side) when it strongly matches another page of the same
+/// template that declares answer cells.
+fn reject_wrong_empty_page(
+    template: &Template,
+    page: &Page,
+    scan: &Gray,
+    page_reg: &registration::Registration,
+    options: Options,
+    registration_options: DetectOptions,
+    check_back_flip: bool,
+) -> Result<()> {
+    for other in &template.pages {
+        if other.index == page.index || !registration::has_answer_cells(other) {
+            continue;
+        }
+        let other_reg =
+            registration::register_candidate(other, scan, registration_options, check_back_flip);
+        if let Ok(other_reg) = other_reg {
+            if crate::orientation::layout_score(other, scan, &other_reg.transform) <= 10.0 {
+                continue;
+            }
+            let expected_other_page = (other.index + 1).to_string();
+            let pno_block = other
+                .blocks
+                .iter()
+                .find(|b| b.kind == BlockKind::PageNumber);
+            let pno = pno_block
+                .map(|block| read_page_number(scan, &other_reg.transform, block, options));
+            let pno_matches = pno.as_ref().is_some_and(|reading| {
+                !reading.needs_review
+                    && reading.selected.as_deref() == Some(expected_other_page.as_str())
+            });
+            let pno_conflicts = pno.as_ref().is_some_and(|reading| {
+                !reading.needs_review
+                    && reading.selected.is_some()
+                    && reading.selected.as_deref() != Some(expected_other_page.as_str())
+            });
+            let enough_marks = other_reg.mode == AlignmentMode::CornerRegistered
+                && (other.marks.len() < 5 || other_reg.image_points.len() + 2 > other.marks.len());
+            let more_marks = other_reg.image_points.len() > page_reg.image_points.len();
+            let strong_mark_match = enough_marks && (more_marks || pno_matches);
+            let clean_answer_match = if strong_mark_match || pno_conflicts {
+                false
+            } else {
+                let response_transform = if other_reg.mode == AlignmentMode::CornerRegistered {
+                    crate::layout::response_transform(other, scan, &other_reg.transform)
+                } else {
+                    other_reg.transform
+                };
+                let probe = read_page(
+                    other,
+                    scan,
+                    &other_reg.transform,
+                    &response_transform,
+                    options,
+                    BarcodeMode::default(),
+                );
+                let total = probe.selections.len();
+                let clean = probe
+                    .selections
+                    .iter()
+                    .filter(|s| s.selected.is_some() && !s.needs_review)
+                    .count();
+                let no_review = probe
+                    .selections
+                    .iter()
+                    .filter(|s| !s.needs_review)
+                    .count();
+                let answered_front = total > 0 && clean >= 4 && clean * 4 >= total;
+                let clean_pno_front = pno_matches && (total == 0 || no_review * 4 >= total * 3);
+                answered_front || clean_pno_front
+            };
+            if strong_mark_match || clean_answer_match {
+                return Err(Error::Registration(format!(
+                    "scan matches template page {} rather than cell-free page {}",
+                    other.index, page.index
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reads the page using an already fitted transform, skipping detection.
@@ -435,16 +551,7 @@ fn read_page_with_mode(
         .blocks
         .iter()
         .find(|b| b.kind == BlockKind::PageNumber)
-        .map(|block| {
-            let cells = fill::measure_solo_block(scan, transform, block, options.measure);
-            let decision = fill::decide(&cells, options.decide);
-            PageNumber {
-                selected: decision.best.map(|i| block.cells[i].label.clone()),
-                confidence: decision.confidence,
-                needs_review: decision.needs_review,
-                reason: decision.reason,
-            }
-        });
+        .map(|block| read_page_number(scan, transform, block, options));
 
     let absent = page
         .blocks
@@ -596,6 +703,40 @@ fn read_multiple(
             0.0
         },
         selected,
+    }
+}
+
+/// Reads the page-number block (`PNO`).
+///
+/// Full-cell measurement works for standard boxes, but thick printed borders
+/// on hollow page-number boxes can survive erosion and trigger a false
+/// `Multiple` review. When that happens on a multi-cell block, re-measuring
+/// the inset interiors against a shared block-level paper reference separates
+/// solidly filled boxes from hollow ones while still flagging genuine
+/// double-marked boxes.
+fn read_page_number(
+    scan: &Gray,
+    transform: &Homography,
+    block: &Block,
+    options: Options,
+) -> PageNumber {
+    let cells = fill::measure_solo_block(scan, transform, block, options.measure);
+    let mut decision = fill::decide(&cells, options.decide);
+    if decision.reason == Some(fill::ReviewReason::Multiple)
+        && block.cells.len() > 1
+        && options.measure.solo_inset > 0.0
+    {
+        let interior = fill::measure_solo_interior_block(scan, transform, block, options.measure);
+        let refined = fill::decide(&interior, options.decide);
+        if !refined.needs_review {
+            decision = refined;
+        }
+    }
+    PageNumber {
+        selected: decision.best.map(|i| block.cells[i].label.clone()),
+        confidence: decision.confidence,
+        needs_review: decision.needs_review,
+        reason: decision.reason,
     }
 }
 

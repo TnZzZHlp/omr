@@ -764,15 +764,29 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
 /// so a scan whose corners are genuinely torn off keeps the plain content
 /// reading.
 pub fn register(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Registration> {
+    register_inner(page, scan, options, true)
+}
+
+fn register_inner(
+    page: &Page,
+    scan: &Gray,
+    options: DetectOptions,
+    enforce_extra_marks: bool,
+) -> Result<Registration> {
     if prefers_quarter_turn(page, scan) {
-        match register_rotated_pair(page, scan, options) {
+        match register_rotated_pair_inner(page, scan, options, enforce_extra_marks) {
             Ok(reg) => Ok(reg),
-            Err(rot_err) => register_pair(page, scan, options).map_err(|_| rot_err),
+            Err(rot_err) => {
+                register_pair_inner(page, scan, options, enforce_extra_marks).map_err(|_| rot_err)
+            }
         }
     } else {
-        match register_pair(page, scan, options) {
+        match register_pair_inner(page, scan, options, enforce_extra_marks) {
             Ok(reg) => Ok(reg),
-            Err(err) => register_rotated_pair(page, scan, options).map_err(|_| err),
+            Err(err) => {
+                register_rotated_pair_inner(page, scan, options, enforce_extra_marks)
+                    .map_err(|_| err)
+            }
         }
     }
 }
@@ -798,9 +812,14 @@ fn prefers_quarter_turn(page: &Page, scan: &Gray) -> bool {
 
 /// Tries 90° clockwise and 270° clockwise (via 180° of the 90°-rotated raster)
 /// and restores the winning transform back into `scan` coordinates.
-fn register_rotated_pair(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Registration> {
+fn register_rotated_pair_inner(
+    page: &Page,
+    scan: &Gray,
+    options: DetectOptions,
+    enforce_extra_marks: bool,
+) -> Result<Registration> {
     let rotated = scan.rotate_90();
-    let mut registration = register_pair(page, &rotated, options)?;
+    let mut registration = register_pair_inner(page, &rotated, options, enforce_extra_marks)?;
     crate::orientation::restore_coordinates(
         &mut registration,
         scan,
@@ -809,9 +828,30 @@ fn register_rotated_pair(page: &Page, scan: &Gray, options: DetectOptions) -> Re
     Ok(registration)
 }
 
-/// Tries upright (`0°`) and upside-down (`180°`) registration on `scan`.
-fn register_pair(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Registration> {
-    let upright = register_upright(page, scan, options);
+/// Registers `scan` against `page` as a candidate sibling page for wrong-page
+/// rejection, reusing the four-orientation strategy while bypassing the
+/// extra-mark missing count gate so a front scan with obscured mid marks can
+/// still be recognized by its layout and printed `PNO`.
+pub(crate) fn register_candidate(
+    page: &Page,
+    scan: &Gray,
+    options: DetectOptions,
+    check_back_flip: bool,
+) -> Result<Registration> {
+    if check_back_flip {
+        register_inner(page, scan, options, false)
+    } else {
+        register_upright_inner(page, scan, options, false)
+    }
+}
+
+fn register_pair_inner(
+    page: &Page,
+    scan: &Gray,
+    options: DetectOptions,
+    enforce_extra_marks: bool,
+) -> Result<Registration> {
+    let upright = register_upright_inner(page, scan, options, enforce_extra_marks);
     let mut cached_normal_score: Option<f64> = None;
     if let Ok(ref normal) = upright {
         // When a page declares no cells at all (e.g. an empty reverse side),
@@ -853,7 +893,7 @@ fn register_pair(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Reg
         }
     }
     let rotated = scan.rotate_180();
-    let inverted = register_upright(page, &rotated, options);
+    let inverted = register_upright_inner(page, &rotated, options, enforce_extra_marks);
     match (upright, inverted) {
         (Ok(normal), Ok(mut upside_down)) => {
             let normal_score = cached_normal_score
@@ -888,6 +928,15 @@ pub(crate) fn register_upright(
     scan: &Gray,
     options: DetectOptions,
 ) -> Result<Registration> {
+    register_upright_inner(page, scan, options, true)
+}
+
+fn register_upright_inner(
+    page: &Page,
+    scan: &Gray,
+    options: DetectOptions,
+    enforce_extra_marks: bool,
+) -> Result<Registration> {
     let registration = match register_by_marks(page, scan, options) {
         Ok(registration) => Ok(registration),
         Err(mark_error) => {
@@ -903,12 +952,30 @@ pub(crate) fn register_upright(
             }
         }
     }?;
+    // A page with extra structural fiducial marks (beyond the 4 outer corners)
+    // should not accept a scan missing 2+ marks (e.g. a 4-corner reverse side
+    // matching a 6-mark front template). Single folded-corner sheets only miss
+    // 1 mark and remain accepted.
+    if enforce_extra_marks
+        && registration.mode == AlignmentMode::CornerRegistered
+        && page.marks.len() >= 5
+        && registration.image_points.len() + 2 <= page.marks.len()
+    {
+        return Err(Error::Registration(format!(
+            "matched only {} of {} declared registration marks",
+            registration.image_points.len(),
+            page.marks.len()
+        )));
+    }
     // A strongly rescaled corner-mark match (e.g. a larger reverse side whose
-    // four corners share the same aspect ratio as the front) or a content-only
-    // fallback must also be backed by the page's declared answer layout when
-    // the page has one.
+    // four corners share the same aspect ratio as the front), a partial-mark
+    // match, or a content-only fallback must also be backed by the page's
+    // declared answer layout when the page has one.
+    let missing_marks = registration.mode == AlignmentMode::CornerRegistered
+        && registration.image_points.len() < page.marks.len();
     if has_answer_cells(page)
         && (registration.mode == AlignmentMode::ContentAligned
+            || missing_marks
             || (registration.scale_x - 1.0).abs() > 0.15
             || (registration.scale_y - 1.0).abs() > 0.15)
         && crate::orientation::layout_score(page, scan, &registration.transform) <= 2.0
@@ -920,7 +987,7 @@ pub(crate) fn register_upright(
     Ok(registration)
 }
 
-fn has_answer_cells(page: &Page) -> bool {
+pub(crate) fn has_answer_cells(page: &Page) -> bool {
     page.blocks.iter().any(|b| !b.cells.is_empty())
 }
 
