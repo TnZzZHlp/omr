@@ -544,3 +544,97 @@ fn front_with_obscured_mid_marks_is_rejected_against_back_template() {
         "unanswered front scan with both mid marks obscured must still be rejected against back template"
     );
 }
+
+#[test]
+fn case_17_blank_white_page_fails_registration() {
+    let suite = cases_root().join("17");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let blank = Gray::new(1144, 1591, vec![255; 1144 * 1591]).expect("blank raster");
+    assert!(omr::register_scan(&template, 0, &blank, None, Options::default()).is_err());
+    assert!(omr::register_scan(&template, 1, &blank, None, Options::default()).is_err());
+}
+
+#[test]
+fn case_17_uniform_dark_page_fails_registration() {
+    let suite = cases_root().join("17");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    // A uniform dark gray scan has high center ink everywhere, so
+    // `has_paper_border` must reject it on both pages despite relaxed JSON
+    // `min_mark_darkness`.
+    let dark = Gray::new(1144, 1591, vec![60; 1144 * 1591]).expect("dark raster");
+    assert!(omr::register_scan(&template, 0, &dark, None, Options::default()).is_err());
+    assert!(omr::register_scan(&template, 1, &dark, None, Options::default()).is_err());
+}
+
+#[test]
+fn case_17_wrong_page_is_rejected_in_both_directions() {
+    let suite = cases_root().join("17");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    for sample in ["1", "2", "3", "4"] {
+        let front = Gray::open(suite.join(format!("data/{sample}/1.jpg"))).expect("front loads");
+        let back = Gray::open(suite.join(format!("data/{sample}/2.jpg"))).expect("back loads");
+        assert!(
+            omr::register_scan(&template, 0, &back, None, Options::default()).is_err(),
+            "case 17 sample {sample} back scan should be rejected against page 0 template"
+        );
+        assert!(
+            omr::register_scan(&template, 1, &front, None, Options::default()).is_err(),
+            "case 17 sample {sample} front scan should be rejected against page 1 template"
+        );
+    }
+    let front = Gray::open(suite.join("data/1/1.jpg")).expect("front loads");
+    let rotated_90 = front.rotate_90();
+    let rotated_270 = front.rotate_270();
+    assert!(
+        omr::register_scan(&template, 1, &rotated_90, None, Options::default()).is_err(),
+        "90-degree rotated front scan should be rejected against page 1 template"
+    );
+    assert!(
+        omr::register_scan(&template, 1, &rotated_270, None, Options::default()).is_err(),
+        "270-degree rotated front scan should be rejected against page 1 template"
+    );
+}
+
+#[test]
+fn case_17_explicit_strict_min_mark_darkness_is_preserved() {
+    let suite = cases_root().join("17");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let front = Gray::open(suite.join("data/1/1.jpg")).expect("front loads");
+    let back = Gray::open(suite.join("data/1/2.jpg")).expect("back loads");
+    let mut options = Options::default();
+    options.registration.min_mark_darkness = 220.0;
+    // On page 0 (dense 1:1 answer grid), corner registration must be rejected
+    // (only content-aligned fallback may succeed, never corner_registered).
+    if let Ok(rec) = omr::register_scan(&template, 0, &front, None, options) {
+        assert_ne!(
+            rec.registration.mode,
+            omr::AlignmentMode::CornerRegistered,
+            "strict min_mark_darkness=220 must not be silently relaxed for corner registration"
+        );
+    }
+    if let Ok((_, reg)) = omr::rectify_scan(
+        &template,
+        0,
+        &front,
+        options,
+        omr::RectifyOptions::default(),
+    ) {
+        assert_ne!(
+            reg.mode,
+            omr::AlignmentMode::CornerRegistered,
+            "strict min_mark_darkness=220 must not be silently relaxed in rectify_scan"
+        );
+    }
+    // On cell-free page 1 (no content-aligned fallback), both paths must fail.
+    assert!(omr::register_scan(&template, 1, &back, None, options).is_err());
+    assert!(
+        omr::rectify_scan(
+            &template,
+            1,
+            &back,
+            options,
+            omr::RectifyOptions::default(),
+        )
+        .is_err()
+    );
+}

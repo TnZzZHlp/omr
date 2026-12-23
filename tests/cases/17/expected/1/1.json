@@ -1,0 +1,248 @@
+{
+  "page": 0,
+  "template_id": "961e63f041ea4be786ad78589394750d",
+  "registration": {
+    "mode": "CornerRegistered",
+    "max_residual": 1.8,
+    "rotation_deg": 0.08,
+    "scale_x": 1.0,
+    "scale_y": 0.999
+  },
+  "page_number": {
+    "name": "PNO",
+    "selected": "1",
+    "needs_review": false,
+    "confidence": 0.76
+  },
+  "candidate_number": {
+    "value": "0257200129",
+    "digits": [
+      "0",
+      "2",
+      "5",
+      "7",
+      "2",
+      "0",
+      "0",
+      "1",
+      "2",
+      "9"
+    ],
+    "needs_review": false
+  },
+  "absent": false,
+  "selections": [
+    {
+      "question": 1,
+      "name": "1",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 0.99
+    },
+    {
+      "question": 2,
+      "name": "2",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.99
+    },
+    {
+      "question": 3,
+      "name": "3",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 4,
+      "name": "4",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.99
+    },
+    {
+      "question": 5,
+      "name": "5",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 0.97
+    },
+    {
+      "question": 6,
+      "name": "6",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 0.98
+    },
+    {
+      "question": 7,
+      "name": "7",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.99
+    },
+    {
+      "question": 8,
+      "name": "8",
+      "selected": "A",
+      "needs_review": false,
+      "confidence": 0.98
+    },
+    {
+      "question": 9,
+      "name": "9",
+      "reason": "NearBlank",
+      "needs_review": true,
+      "confidence": 0.36
+    },
+    {
+      "question": 10,
+      "name": "10",
+      "selected": "A",
+      "needs_review": false,
+      "confidence": 0.99
+    },
+    {
+      "question": 11,
+      "name": "11",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 0.98
+    },
+    {
+      "question": 12,
+      "name": "12",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 13,
+      "name": "13",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 14,
+      "name": "14",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 15,
+      "name": "15",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.99
+    },
+    {
+      "question": 16,
+      "name": "16",
+      "selected": "A",
+      "needs_review": false,
+      "confidence": 0.95
+    },
+    {
+      "question": 17,
+      "name": "17",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.98
+    },
+    {
+      "question": 18,
+      "name": "18",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.99
+    },
+    {
+      "question": 19,
+      "name": "19",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 0.98
+    },
+    {
+      "question": 20,
+      "name": "20",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.98
+    },
+    {
+      "question": 21,
+      "name": "21",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 0.96
+    },
+    {
+      "question": 22,
+      "name": "22",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 0.99
+    },
+    {
+      "question": 23,
+      "name": "23",
+      "selected": "A",
+      "needs_review": false,
+      "confidence": 0.99
+    },
+    {
+      "question": 24,
+      "name": "24",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.98
+    },
+    {
+      "question": 25,
+      "name": "25",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 26,
+      "name": "26",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.99
+    },
+    {
+      "question": 27,
+      "name": "27",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 0.98
+    },
+    {
+      "question": 28,
+      "name": "28",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.98
+    },
+    {
+      "question": 29,
+      "name": "29",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 0.97
+    },
+    {
+      "question": 30,
+      "name": "30",
+      "reason": "Faint",
+      "needs_review": true,
+      "confidence": 0.43
+    }
+  ],
+  "review_count": 2,
+  "overlay": "0000c30a:bc2c51fe429566d3"
+}

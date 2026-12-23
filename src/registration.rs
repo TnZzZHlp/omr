@@ -171,6 +171,11 @@ pub(crate) fn resolve_detect_options(
 /// skipped near the page edge only while most of the layout stays visible; and
 /// a final score threshold rejects a scan of a different template outright.
 fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Result<Registration> {
+    if prefers_quarter_turn(page, scan) {
+        return Err(Error::Registration(
+            "content alignment skipped for transposed scan aspect ratio".into(),
+        ));
+    }
     let blocks: Vec<&Block> = page
         .blocks
         .iter()
@@ -1554,6 +1559,14 @@ fn mark_ink(scan: &Gray, point: Point, size: f64) -> f64 {
 }
 
 fn has_paper_border(scan: &Gray, point: Point, size: f64, min_darkness: f64) -> bool {
+    // When `min_darkness` is relaxed below `DEFAULT_MIN_MARK_DARKNESS` for
+    // padded JSON mark windows, reusing that low floor as the neighbor ceiling
+    // would reject crisp marks sitting near thin printed lines or text. Scale
+    // the paper ceiling with the mark's own darkness (capped at the default
+    // floor) so strong marks tolerate nearby light print while faint uniform
+    // gray shadows remain rejected.
+    let center = mark_ink(scan, point, size);
+    let border_limit = min_darkness.max((center * 0.4).min(DEFAULT_MIN_MARK_DARKNESS));
     let sides = [
         Point::new(point.x - size, point.y),
         Point::new(point.x + size, point.y),
@@ -1562,7 +1575,7 @@ fn has_paper_border(scan: &Gray, point: Point, size: f64, min_darkness: f64) -> 
     ];
     sides
         .iter()
-        .filter(|&&side| mark_ink(scan, side, size) < min_darkness)
+        .filter(|&&side| mark_ink(scan, side, size) < border_limit)
         .count()
         >= 3
 }
