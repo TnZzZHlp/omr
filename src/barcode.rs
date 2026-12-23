@@ -8,10 +8,10 @@ use crate::error::{Error, Result};
 use crate::geometry::{Homography, Point, Rect};
 use crate::gray::Gray;
 use rayon::prelude::*;
-use std::cell::RefCell;
+use std::cell::Cell;
 
 thread_local! {
-    static BARCODE_INK_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static BARCODE_INK_SCRATCH: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
 }
 
 /// Symbol patterns of Code 128 in element widths, indexed by symbol value.
@@ -151,8 +151,8 @@ pub fn decode_block_with_mode(
         && c3.x <= safe_max_x
         && c3.y <= safe_max_y;
 
-    BARCODE_INK_SCRATCH.with(|cell| {
-        let mut ink_buf = cell.borrow_mut();
+    let mut ink_buf = BARCODE_INK_SCRATCH.with(Cell::take);
+    let result = (|| {
         let needed = rows * cols;
         if ink_buf.len() < needed {
             ink_buf.resize(needed, 0.0);
@@ -295,7 +295,16 @@ pub fn decode_block_with_mode(
             }
         }
         linear_result
-    })
+    })();
+    BARCODE_INK_SCRATCH.with(|cell| {
+        let prev = cell.take();
+        cell.set(if ink_buf.capacity() >= prev.capacity() {
+            ink_buf
+        } else {
+            prev
+        });
+    });
+    result
 }
 
 fn decode_linear(ink: &[f32], cols: usize, rows: usize) -> Result<BarcodeResult> {

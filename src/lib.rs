@@ -39,6 +39,7 @@ pub mod gray;
 mod layout;
 mod orientation;
 pub mod recognize;
+pub mod rectify;
 pub mod registration;
 pub mod template;
 pub mod template_json;
@@ -51,6 +52,11 @@ pub use gray::Gray;
 pub use recognize::{
     read_with_transform, register_scan, AbsentMark, Options, PageNumber, Recognition,
     RegistrationInfo, Selection,
+};
+pub use rectify::{
+    detect_auto_corners, rectify_auto_image, rectify_dynamic_image, rectify_gray, rectify_image,
+    rectify_rgb, rectify_scan, AutoCorners, AutoOrientation, AutoRectifyOptions, CropBounds,
+    OutputScale, RectifyOptions,
 };
 pub use registration::AlignmentMode;
 pub use template::{Block, BlockKind, Mark, Page, Template};

@@ -178,6 +178,51 @@ impl Gray {
         Gray::new(w, h, pixels).expect("consistent raster")
     }
 
+    /// Rotates the raster 90 degrees clockwise (`width x height` -> `height x width`).
+    pub fn rotate_90(&self) -> Self {
+        let (w, h) = (self.width, self.height);
+        let mut pixels = vec![0u8; w * h];
+        for y in 0..h {
+            let dst_x = h - 1 - y;
+            let row = &self.pixels[y * w..(y + 1) * w];
+            for (x, &px) in row.iter().enumerate() {
+                pixels[x * h + dst_x] = px;
+            }
+        }
+        Self {
+            width: h,
+            height: w,
+            pixels,
+        }
+    }
+
+    /// Rotates the raster 180 degrees (`width x height` -> `width x height`).
+    pub fn rotate_180(&self) -> Self {
+        Self {
+            width: self.width,
+            height: self.height,
+            pixels: self.pixels.iter().rev().copied().collect(),
+        }
+    }
+
+    /// Rotates the raster 270 degrees clockwise / 90 degrees counter-clockwise
+    /// (`width x height` -> `height x width`).
+    pub fn rotate_270(&self) -> Self {
+        let (w, h) = (self.width, self.height);
+        let mut pixels = vec![0u8; w * h];
+        for y in 0..h {
+            let row = &self.pixels[y * w..(y + 1) * w];
+            for (x, &px) in row.iter().enumerate() {
+                pixels[(w - 1 - x) * h + y] = px;
+            }
+        }
+        Self {
+            width: h,
+            height: w,
+            pixels,
+        }
+    }
+
     /// Writes a binary PGM (`P5`) dump, which keeps debug output dependency
     /// free.
     pub fn save_pgm(&self, path: impl AsRef<std::path::Path>) -> Result<()> {

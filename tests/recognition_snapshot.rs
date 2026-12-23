@@ -340,3 +340,49 @@ fn previews_keep_the_scan_resolution() {
         }
     }
 }
+
+#[test]
+fn wrong_page_back_is_rejected_against_front_template() {
+    let suite = cases_root().join("15");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    for sample in ["1", "2", "3"] {
+        let back = Gray::open(suite.join(format!("data/{sample}/2.jpg"))).expect("scan loads");
+        let result = omr::register_scan(&template, 0, &back, None, Options::default());
+        assert!(
+            result.is_err(),
+            "case 15 sample {sample} back page should be rejected against page 0 template"
+        );
+    }
+}
+
+#[test]
+fn blank_white_page_fails_registration() {
+    let suite = cases_root().join("15");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let blank = Gray::new(1797, 1269, vec![255; 1797 * 1269]).expect("blank raster");
+    assert!(omr::register_scan(&template, 0, &blank, None, Options::default()).is_err());
+    assert!(omr::register_scan(&template, 1, &blank, None, Options::default()).is_err());
+}
+
+#[test]
+fn strict_min_mark_darkness_is_not_silently_relaxed() {
+    let suite = cases_root().join("15");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let scan = Gray::open(suite.join("data/1/1.jpg")).expect("scan loads");
+    let mut options = Options::default();
+    options.registration.min_mark_darkness = 180.0;
+    // Public `register_scan` (with default ScanControls) must preserve explicit
+    // caller overrides of `min_mark_darkness`.
+    assert!(omr::register_scan(&template, 0, &scan, None, options).is_err());
+    // Rectification path must likewise preserve explicit caller overrides.
+    assert!(
+        omr::rectify_scan(
+            &template,
+            0,
+            &scan,
+            options,
+            omr::RectifyOptions::default(),
+        )
+        .is_err()
+    );
+}

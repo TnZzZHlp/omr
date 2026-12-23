@@ -219,27 +219,11 @@ pub fn register_scan_with(
         }
         None => scan,
     };
-    // The template's `minrate` says how full a corner mark must be. A 0 (or
-    // small) value means the generator did not measure a solid mark — the JSON
-    // templates write it for multi-shape mark strips — so the solid-square
-    // default would reject real marks on lighter scans and the threshold
-    // relaxes to a floor.
-    let mut registration_options = options.registration;
-    if let Some(minrate) = template
-        .mark_minrate
-        .filter(|_| controls.use_template_density)
-    {
-        if minrate < 1.0 {
-            let relaxed = if minrate > 0.0 {
-                minrate * 255.0 * 0.6
-            } else {
-                40.0
-            };
-            registration_options.min_mark_darkness = registration_options
-                .min_mark_darkness
-                .min(relaxed.max(40.0));
-        }
-    }
+    let registration_options = registration::resolve_detect_options(
+        template,
+        options.registration,
+        controls.use_template_density,
+    );
     let registration = if controls.check_back_flip {
         registration::register(page, work, registration_options)?
     } else {

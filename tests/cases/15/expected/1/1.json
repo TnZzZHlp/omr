@@ -1,0 +1,108 @@
+{
+  "page": 0,
+  "template_id": "64b12a5100574385b8b11b2cc962ee9f",
+  "registration": {
+    "mode": "CornerRegistered",
+    "max_residual": 4.1,
+    "rotation_deg": -0.01,
+    "scale_x": 0.967,
+    "scale_y": 0.982
+  },
+  "page_number": {
+    "name": "PNO",
+    "selected": "1",
+    "needs_review": false,
+    "confidence": 0.94
+  },
+  "candidate_number": {
+    "value": "0735201001",
+    "digits": [
+      "0",
+      "7",
+      "3",
+      "5",
+      "2",
+      "0",
+      "1",
+      "0",
+      "0",
+      "1"
+    ],
+    "needs_review": false
+  },
+  "absent": false,
+  "selections": [
+    {
+      "question": 1,
+      "name": "1",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 2,
+      "name": "2",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 3,
+      "name": "3",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 4,
+      "name": "4",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 5,
+      "name": "5",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 6,
+      "name": "6",
+      "selected": "A",
+      "needs_review": false,
+      "confidence": 0.99
+    },
+    {
+      "question": 7,
+      "name": "7",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 8,
+      "name": "8",
+      "selected": "B",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 9,
+      "name": "9",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 1.0
+    },
+    {
+      "question": 10,
+      "name": "10",
+      "selected": "D",
+      "needs_review": false,
+      "confidence": 1.0
+    }
+  ],
+  "review_count": 0,
+  "overlay": "00007783:c682db5ac4366201"
+}

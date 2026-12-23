@@ -37,10 +37,10 @@ use crate::geometry::{Homography, Point, Rect};
 use crate::gray::Gray;
 use crate::template::{Block, BlockKind, Gray2, Page};
 use rayon::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 thread_local! {
-    static CONTENT_INTEGRAL_SCRATCH: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static CONTENT_INTEGRAL_SCRATCH: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
     static DARKNESS_COL_SCRATCH: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -113,8 +113,11 @@ impl Registration {
 
 #[derive(Clone, Copy, Debug)]
 pub struct DetectOptions {
-    /// Mean darkness a corner window must reach, on a 0..255 scale. A filled mark
-    /// is near 200, blank paper near 0.
+    /// Mean darkness a corner window must reach during the darkness sweep (and
+    /// the upper bound for its surrounding paper border), on a 0..255 scale. A
+    /// filled mark is near 200, blank paper near 0. Stamp correlation (used for
+    /// non-square shapes such as rings or triangles) is governed separately by
+    /// `min_patch_score`.
     pub min_mark_darkness: f64,
     /// Correlation a template stamp must reach to be accepted, 0..1.
     pub min_patch_score: f64,
@@ -125,15 +128,34 @@ pub struct DetectOptions {
     pub window_ratio: f64,
 }
 
+pub(crate) const DEFAULT_MIN_MARK_DARKNESS: f64 = 90.0;
+
 impl Default for DetectOptions {
     fn default() -> Self {
         Self {
-            min_mark_darkness: 90.0,
+            min_mark_darkness: DEFAULT_MIN_MARK_DARKNESS,
             min_patch_score: 0.55,
             search_radius: 3.0,
             window_ratio: 0.8,
         }
     }
+}
+
+/// Relaxes the default mark darkness floor for JSON templates whose `dwds`
+/// boxes are padded search windows around rectangular marks, while preserving
+/// any explicit caller override of `min_mark_darkness`.
+pub(crate) fn resolve_detect_options(
+    template: &crate::template::Template,
+    mut options: DetectOptions,
+    use_template_density: bool,
+) -> DetectOptions {
+    if use_template_density
+        && template.mark_minrate.is_some()
+        && (options.min_mark_darkness - DEFAULT_MIN_MARK_DARKNESS).abs() < f64::EPSILON
+    {
+        options.min_mark_darkness = 40.0;
+    }
+    options
 }
 
 /// Aligns the scan on the printed content of the answer blocks (the fallback
@@ -268,9 +290,8 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
     let span = 600i32;
     let coarse = 8i32;
 
-    CONTENT_INTEGRAL_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-
+    let mut scratch = CONTENT_INTEGRAL_SCRATCH.with(Cell::take);
+    let result = (|| {
         // --- Stage 1: 2x-downsampled integral (5x3 blur == 10x6 at 1x) ---
         let w2 = w / 2;
         let h2 = h / 2;
@@ -719,7 +740,16 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
             scale_x: 1.0,
             scale_y: 1.0,
         })
-    })
+    })();
+    CONTENT_INTEGRAL_SCRATCH.with(|cell| {
+        let prev = cell.take();
+        cell.set(if scratch.capacity() >= prev.capacity() {
+            scratch
+        } else {
+            prev
+        });
+    });
+    result
 }
 
 /// Fits the scan to the template page: corner marks first, printed content as
@@ -734,6 +764,53 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
 /// so a scan whose corners are genuinely torn off keeps the plain content
 /// reading.
 pub fn register(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Registration> {
+    if prefers_quarter_turn(page, scan) {
+        match register_rotated_pair(page, scan, options) {
+            Ok(reg) => Ok(reg),
+            Err(rot_err) => register_pair(page, scan, options).map_err(|_| rot_err),
+        }
+    } else {
+        match register_pair(page, scan, options) {
+            Ok(reg) => Ok(reg),
+            Err(err) => register_rotated_pair(page, scan, options).map_err(|_| err),
+        }
+    }
+}
+
+/// True when the template and scan clearly have transposed aspect ratios
+/// (landscape vs portrait), meaning a 90° or 270° rotation should be tried
+/// before 0°/180°.
+fn prefers_quarter_turn(page: &Page, scan: &Gray) -> bool {
+    let Some(extent) = page.extent() else {
+        return false;
+    };
+    let (tw, th) = (extent.width(), extent.height());
+    let (sw, sh) = (scan.width() as f64, scan.height() as f64);
+    if tw <= 0.0 || th <= 0.0 || sw <= 0.0 || sh <= 0.0 {
+        return false;
+    }
+    let template_landscape = tw > th * 1.15;
+    let template_portrait = th > tw * 1.15;
+    let scan_landscape = sw > sh * 1.15;
+    let scan_portrait = sh > sw * 1.15;
+    (template_landscape && scan_portrait) || (template_portrait && scan_landscape)
+}
+
+/// Tries 90° clockwise and 270° clockwise (via 180° of the 90°-rotated raster)
+/// and restores the winning transform back into `scan` coordinates.
+fn register_rotated_pair(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Registration> {
+    let rotated = scan.rotate_90();
+    let mut registration = register_pair(page, &rotated, options)?;
+    crate::orientation::restore_coordinates(
+        &mut registration,
+        scan,
+        crate::orientation::QuarterTurn::Deg90,
+    );
+    Ok(registration)
+}
+
+/// Tries upright (`0°`) and upside-down (`180°`) registration on `scan`.
+fn register_pair(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Registration> {
     let upright = register_upright(page, scan, options);
     let mut cached_normal_score: Option<f64> = None;
     if let Ok(ref normal) = upright {
@@ -775,11 +852,7 @@ pub fn register(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Regi
             }
         }
     }
-    let rotated = Gray::new(
-        scan.width(),
-        scan.height(),
-        scan.pixels().iter().rev().copied().collect(),
-    )?;
+    let rotated = scan.rotate_180();
     let inverted = register_upright(page, &rotated, options);
     match (upright, inverted) {
         (Ok(normal), Ok(mut upside_down)) => {
@@ -788,14 +861,22 @@ pub fn register(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Regi
             let inverted_score =
                 crate::orientation::layout_score(page, &rotated, &upside_down.transform);
             if inverted_score > normal_score + 2.0 {
-                crate::orientation::restore_coordinates(&mut upside_down, scan);
+                crate::orientation::restore_coordinates(
+                    &mut upside_down,
+                    scan,
+                    crate::orientation::QuarterTurn::Deg180,
+                );
                 Ok(upside_down)
             } else {
                 Ok(normal)
             }
         }
         (Err(_), Ok(mut upside_down)) => {
-            crate::orientation::restore_coordinates(&mut upside_down, scan);
+            crate::orientation::restore_coordinates(
+                &mut upside_down,
+                scan,
+                crate::orientation::QuarterTurn::Deg180,
+            );
             Ok(upside_down)
         }
         (normal, Err(_)) => normal,
@@ -807,15 +888,301 @@ pub(crate) fn register_upright(
     scan: &Gray,
     options: DetectOptions,
 ) -> Result<Registration> {
-    match register_by_marks(page, scan, options) {
+    let registration = match register_by_marks(page, scan, options) {
         Ok(registration) => Ok(registration),
-        Err(mark_error) => match register_by_content(page, scan, options) {
-            Ok(shifted) => {
-                Ok(register_by_marks_from(page, scan, &shifted, options).unwrap_or(shifted))
+        Err(mark_error) => {
+            if let Some(registration) = register_by_global_marks(page, scan, options) {
+                Ok(registration)
+            } else {
+                match register_by_content(page, scan, options) {
+                    Ok(shifted) => {
+                        Ok(register_by_marks_from(page, scan, &shifted, options).unwrap_or(shifted))
+                    }
+                    Err(_) => Err(mark_error),
+                }
             }
-            Err(_) => Err(mark_error),
-        },
+        }
+    }?;
+    // A strongly rescaled corner-mark match (e.g. a larger reverse side whose
+    // four corners share the same aspect ratio as the front) or a content-only
+    // fallback must also be backed by the page's declared answer layout when
+    // the page has one.
+    if has_answer_cells(page)
+        && (registration.mode == AlignmentMode::ContentAligned
+            || (registration.scale_x - 1.0).abs() > 0.15
+            || (registration.scale_y - 1.0).abs() > 0.15)
+        && crate::orientation::layout_score(page, scan, &registration.transform) <= 2.0
+    {
+        return Err(Error::Registration(
+            "registered marks do not match this page's answer layout".into(),
+        ));
     }
+    Ok(registration)
+}
+
+fn has_answer_cells(page: &Page) -> bool {
+    page.blocks.iter().any(|b| !b.cells.is_empty())
+}
+
+/// Global corner-mark fallback for scans where the printed sheet is strongly
+/// scaled or shifted inside the scan frame (e.g. wide asymmetric scanner
+/// margins) so local search near the template's nominal positions cannot reach
+/// the marks.
+///
+/// Finds isolated solid dark blobs on a 2x-downsampled binary integral image,
+/// hypotheses similarity transforms from template diagonal corner pairs, and
+/// feeds the best consensus into the standard refinement & validation pipeline.
+fn register_by_global_marks(
+    page: &Page,
+    scan: &Gray,
+    options: DetectOptions,
+) -> Option<Registration> {
+    let corners: Vec<Corner> = page
+        .marks
+        .iter()
+        .filter_map(|mark| Corner::of(mark, page))
+        .collect();
+    if corners.len() < 3 {
+        return None;
+    }
+
+    let mut sizes: Vec<f64> = corners.iter().map(|c| c.size).collect();
+    sizes.sort_by(f64::total_cmp);
+    let mark_size = sizes[sizes.len() / 2].max(8.0);
+
+    let (w, h) = (scan.width(), scan.height());
+    let w2 = w / 2;
+    let h2 = h / 2;
+    if w2 < 16 || h2 < 16 {
+        return None;
+    }
+
+    // Estimate paper brightness (90th percentile) to derive an ink threshold.
+    let pixels = scan.pixels();
+    let mut hist = [0u32; 256];
+    let mut sample_count = 0usize;
+    let mut idx = 0usize;
+    while idx < pixels.len() {
+        hist[usize::from(pixels[idx])] += 1;
+        idx += 13;
+        sample_count += 1;
+    }
+    let target_rank = sample_count * 9 / 10;
+    let mut acc = 0usize;
+    let mut paper = 200u8;
+    for (val, &count) in hist.iter().enumerate() {
+        acc += count as usize;
+        if acc > target_rank {
+            paper = (val as u8).max(1);
+            break;
+        }
+    }
+    let ink_level = (f64::from(paper) - 55.0).max(1.0) as u8;
+
+    // 2x-downsampled binary ink integral image (0..=4 per 2x2 block).
+    let stride2 = w2 + 1;
+    let mut int2 = vec![0u32; stride2 * (h2 + 1)];
+    for y2 in 0..h2 {
+        let r0 = &pixels[(y2 * 2) * w..(y2 * 2) * w + w2 * 2];
+        let r1 = &pixels[(y2 * 2 + 1) * w..(y2 * 2 + 1) * w + w2 * 2];
+        let row_off = (y2 + 1) * stride2;
+        let prev_off = y2 * stride2;
+        let mut row_sum = 0u32;
+        for x2 in 0..w2 {
+            let x = x2 * 2;
+            let dark = u32::from(r0[x] < ink_level)
+                + u32::from(r0[x + 1] < ink_level)
+                + u32::from(r1[x] < ink_level)
+                + u32::from(r1[x + 1] < ink_level);
+            row_sum += dark;
+            int2[row_off + x2 + 1] = int2[prev_off + x2 + 1] + row_sum;
+        }
+    }
+
+    let rect_sum = |x0: usize, y0: usize, x1: usize, y1: usize| -> u32 {
+        int2[y1 * stride2 + x1] + int2[y0 * stride2 + x0]
+            - int2[y0 * stride2 + x1]
+            - int2[y1 * stride2 + x0]
+    };
+
+    // Inner probe box sized to ~55% of nominal mark size at 2x scale so marks
+    // scaled down to ~0.65x still fill it completely; outer ring rejects large
+    // dark scanner borders and dense text blocks.
+    let probe = ((mark_size * 0.55) / 2.0).round().clamp(4.0, 20.0) as usize;
+    let outer_pad = (probe * 2).max(6);
+    if w2 <= probe + outer_pad * 2 || h2 <= probe + outer_pad * 2 {
+        return None;
+    }
+    let inner_max = (probe * probe * 4) as u32;
+    let inner_min = (inner_max * 75) / 100;
+
+    let mut raw_hits: Vec<(f64, f64, u32)> = Vec::new();
+    let step = (probe / 2).max(2);
+    let mut y = outer_pad;
+    while y + probe + outer_pad <= h2 {
+        let mut x = outer_pad;
+        while x + probe + outer_pad <= w2 {
+            let inner = rect_sum(x, y, x + probe, y + probe);
+            if inner >= inner_min {
+                let ox0 = x - outer_pad;
+                let oy0 = y - outer_pad;
+                let ox1 = x + probe + outer_pad;
+                let oy1 = y + probe + outer_pad;
+                let outer = rect_sum(ox0, oy0, ox1, oy1);
+                let ring_pixels = ((ox1 - ox0) * (oy1 - oy0) - probe * probe) * 4;
+                let ring_dark = outer.saturating_sub(inner);
+                if (ring_dark as usize) * 100 <= ring_pixels * 42 {
+                    let cx = (x as f64 + probe as f64 * 0.5) * 2.0;
+                    let cy = (y as f64 + probe as f64 * 0.5) * 2.0;
+                    raw_hits.push((cx, cy, inner));
+                }
+            }
+            x += step;
+        }
+        y += step;
+    }
+    if raw_hits.len() < 3 {
+        return None;
+    }
+
+    // Cluster nearby hits into isolated mark centroids.
+    let cluster_r = (mark_size * 1.8).max(32.0);
+    let mut clusters: Vec<(f64, f64, f64)> = Vec::new(); // (sum_x, sum_y, weight)
+    for (cx, cy, score) in raw_hits {
+        let w = f64::from(score);
+        if let Some(c) = clusters.iter_mut().find(|c| {
+            let mx = c.0 / c.2;
+            let my = c.1 / c.2;
+            (mx - cx).abs() < cluster_r && (my - cy).abs() < cluster_r
+        }) {
+            c.0 += cx * w;
+            c.1 += cy * w;
+            c.2 += w;
+        } else {
+            clusters.push((cx * w, cy * w, w));
+        }
+    }
+    clusters.sort_by(|a, b| b.2.total_cmp(&a.2));
+    clusters.truncate(40);
+    let candidates: Vec<Point> = clusters
+        .into_iter()
+        .map(|(sx, sy, sw)| Point::new(sx / sw, sy / sw))
+        .collect();
+    if candidates.len() < 3 {
+        return None;
+    }
+
+    // Pick up to two widest-separated template corner pairs (the two diagonals
+    // of a 4-corner sheet) so a folded corner still leaves one intact pair.
+    let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+    for i in 0..corners.len() {
+        for j in (i + 1)..corners.len() {
+            pairs.push((i, j, corners[i].point.distance(corners[j].point)));
+        }
+    }
+    pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let mut anchor_pairs: Vec<(usize, usize)> = Vec::new();
+    for (i, j, _) in pairs {
+        if anchor_pairs.is_empty()
+            || anchor_pairs
+                .iter()
+                .all(|&(a, b)| a != i && a != j && b != i && b != j)
+        {
+            anchor_pairs.push((i, j));
+            if anchor_pairs.len() == 2 {
+                break;
+            }
+        }
+    }
+
+    let max_rot_rad = 15.0f64.to_radians();
+    let mut best_guesses: Vec<(usize, f64, Homography)> = Vec::new();
+    for &(ai, bi) in &anchor_pairs {
+        let ta = corners[ai].point;
+        let tb = corners[bi].point;
+        let d_tpl = ta.distance(tb);
+        if d_tpl < 10.0 {
+            continue;
+        }
+        let tpl_angle = (tb.y - ta.y).atan2(tb.x - ta.x);
+        for (ci, &pa) in candidates.iter().enumerate() {
+            for (cj, &pb) in candidates.iter().enumerate() {
+                if ci == cj {
+                    continue;
+                }
+                let d_img = pa.distance(pb);
+                let scale = d_img / d_tpl;
+                if !(0.65..=1.55).contains(&scale) {
+                    continue;
+                }
+                let img_angle = (pb.y - pa.y).atan2(pb.x - pa.x);
+                let mut d_ang = (img_angle - tpl_angle).abs();
+                if d_ang > std::f64::consts::PI {
+                    d_ang = std::f64::consts::TAU - d_ang;
+                }
+                if d_ang > max_rot_rad {
+                    continue;
+                }
+                let Ok(guess) = Homography::fit_similarity(&[ta, tb], &[pa, pb]) else {
+                    continue;
+                };
+                let tol = (mark_size * scale * 1.6).max(28.0);
+                let mut matched = 0usize;
+                let mut err_sum = 0.0f64;
+                for corner in &corners {
+                    let pred = guess.apply(corner.point);
+                    if let Some(d) = candidates
+                        .iter()
+                        .map(|c| c.distance(pred))
+                        .reduce(f64::min)
+                        .filter(|&d| d <= tol)
+                    {
+                        matched += 1;
+                        err_sum += d;
+                    }
+                }
+                if matched >= 3 {
+                    best_guesses.push((matched, err_sum / matched as f64, guess));
+                }
+            }
+        }
+    }
+    if best_guesses.is_empty() {
+        return None;
+    }
+    best_guesses.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    // Try up to 4 distinct top guesses through the full mark refinement &
+    // plausibility pipeline.
+    let mut tried_origins: Vec<Point> = Vec::new();
+    for (_, _, guess) in best_guesses {
+        if tried_origins.len() >= 4 {
+            break;
+        }
+        let origin = guess.apply(Point::new(0.0, 0.0));
+        if tried_origins.iter().any(|o| o.distance(origin) < 20.0) {
+            continue;
+        }
+        tried_origins.push(origin);
+        let mut found = locate_all(scan, &corners, &guess, options);
+        if found.iter().filter(|p| p.is_some()).count() < 3 {
+            continue;
+        }
+        if !on_ink(scan, &corners, &found, &guess, options) {
+            continue;
+        }
+        let Ok(coherent) = fit_consistent(&corners, &mut found) else {
+            continue;
+        };
+        let mut refined = refine_from(scan, &corners, &coherent, &found, options);
+        let Ok(best) = fit_consistent(&corners, &mut refined) else {
+            continue;
+        };
+        if let Ok(reg) = finish_from(&corners, best) {
+            return Some(reg);
+        }
+    }
+    None
 }
 
 /// Retries the corner marks from a content-aligned registration.
@@ -1175,7 +1542,19 @@ fn register_by_marks(page: &Page, scan: &Gray, options: DetectOptions) -> Result
     let mut attempt = locate_all(scan, &corners, &Homography::identity(), options);
     let mut error = Some(no_marks_error(&corners, &attempt, &Homography::identity()));
     if attempt.iter().filter(|p| p.is_some()).count() < 3 {
-        for scale in [0.97f64, 1.03] {
+        let mut scales = vec![0.97f64, 1.03];
+        let est_w = template_box.x0 + template_box.x1;
+        let est_h = template_box.y0 + template_box.y1;
+        if est_w > 0.0 && est_h > 0.0 {
+            let inferred =
+                0.5 * (scan.width() as f64 / est_w + scan.height() as f64 / est_h);
+            if (0.65..=1.6).contains(&inferred) && (inferred - 1.0).abs() > 0.05 {
+                scales.push(inferred);
+                scales.push(inferred * 0.97);
+                scales.push(inferred * 1.03);
+            }
+        }
+        for scale in scales {
             let guess = fit_box_to_scan(template_box, scale, scan);
             let found = locate_all(scan, &corners, &guess, options);
             if found.iter().filter(|p| p.is_some()).count() >= 3
