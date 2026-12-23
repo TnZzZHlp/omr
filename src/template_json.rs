@@ -64,6 +64,8 @@ struct ItemDef {
     #[serde(default = "one")]
     dx: i64,
     #[serde(default)]
+    css: String,
+    #[serde(default)]
     stfs: f64,
     #[serde(default)]
     stda: String,
@@ -268,6 +270,13 @@ fn is_barcode_area(item: &ItemDef) -> bool {
 /// would rank all hundred cells of the grid against each other and report a
 /// single digit instead of the number.
 fn item_blocks(item: &ItemDef, kind: BlockKind, raw_type: &str) -> Result<Vec<Block>> {
+    if kind == BlockKind::CandidateNumber
+        && item.zxs.len() == 1
+        && item.zxs[0].hs > 1
+        && item.zxs[0].ls > 1
+    {
+        return candidate_matrix_blocks(item, &item.zxs[0], raw_type);
+    }
     let digit_grid = kind == BlockKind::CandidateNumber
         && item.zxs.len() > 1
         && item.zxs.iter().all(|zx| zx.hs > 1);
@@ -282,6 +291,121 @@ fn item_blocks(item: &ItemDef, kind: BlockKind, raw_type: &str) -> Result<Vec<Bl
             item_block(item, std::slice::from_ref(zx), name, kind, raw_type)
         })
         .collect()
+}
+
+/// Splits a single-`zx` 2D candidate-number matrix (`hs > 1` and `ls > 1`, e.g.
+/// `css: "{SX}"` with 100 row-major cells) into one [`Block`] per digit
+/// position (`KSH.1`, `KSH.2`, …), matching multi-`zx` JSON and `.mb` grids.
+fn candidate_matrix_blocks(
+    item: &ItemDef,
+    zx: &CellDef,
+    raw_type: &str,
+) -> Result<Vec<Block>> {
+    let rows = zx.hs.max(1) as usize;
+    let columns = zx.ls.max(1) as usize;
+    let numbers: Vec<Vec<f64>> = zx
+        .zbs
+        .split(';')
+        .filter(|s| !s.trim().is_empty())
+        .map(|spec| {
+            spec.split(',')
+                .map(|v| v.trim().parse::<f64>().unwrap_or(0.0))
+                .collect()
+        })
+        .collect();
+    let option_labels: Vec<String> = zx
+        .hlys
+        .split(',')
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .collect();
+
+    let cell_at = |row: usize, col: usize| -> Option<(Rect, String)> {
+        let idx = row * columns + col;
+        let n = numbers.get(idx)?;
+        if n.len() < 4 {
+            return None;
+        }
+        let label = if option_labels.len() == rows * columns {
+            option_labels[idx].clone()
+        } else if option_labels.len() == rows {
+            option_labels[row].clone()
+        } else if option_labels.len() == columns {
+            option_labels[col].clone()
+        } else {
+            row.to_string()
+        };
+        Some((Rect::new(n[0], n[1], n[0] + n[2], n[1] + n[3]), label))
+    };
+
+    // Vertical (`{SX}`, default): each column is one digit with options down
+    // the rows. Horizontal (`{HX}`): each row is one digit with options across
+    // the columns.
+    let horizontal = if item.css.contains("{HX}") {
+        true
+    } else if item.css.contains("{SX}") {
+        false
+    } else if option_labels.len() == rows * columns {
+        let first_row_distinct = option_labels[..columns]
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            > 1;
+        let first_col_distinct = (0..rows)
+            .map(|r| &option_labels[r * columns])
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            > 1;
+        first_row_distinct && !first_col_distinct
+    } else {
+        false
+    };
+
+    let answer_key = (!item.stda.trim().is_empty()).then(|| item.stda.trim().to_owned());
+    let score = (item.stfs > 0.0).then_some(item.stfs);
+    let digit_count = if horizontal { rows } else { columns };
+    let mut blocks = Vec::with_capacity(digit_count);
+    for digit in 0..digit_count {
+        let mut cells = Vec::new();
+        if horizontal {
+            for col in 0..columns {
+                if let Some((rect, label)) = cell_at(digit, col) {
+                    cells.push(Cell {
+                        column: col,
+                        row: 0,
+                        label,
+                        rect,
+                    });
+                }
+            }
+        } else {
+            for row in 0..rows {
+                if let Some((rect, label)) = cell_at(row, digit) {
+                    cells.push(Cell {
+                        column: 0,
+                        row,
+                        label,
+                        rect,
+                    });
+                }
+            }
+        }
+        let name = format!("{}.{}", item.sbx, digit + 1);
+        let Some(area) = cells.iter().map(|c| c.rect).reduce(Rect::union) else {
+            return Err(Error::Template(format!("item {name} declares no cells")));
+        };
+        blocks.push(Block {
+            name,
+            kind: BlockKind::CandidateNumber,
+            question: None,
+            answer_key: answer_key.clone(),
+            score,
+            area,
+            cells,
+            raw_type: raw_type.to_owned(),
+        });
+    }
+    Ok(blocks)
 }
 
 /// Converts one item, or one `zx` group of it, into a block by expanding every

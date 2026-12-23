@@ -936,6 +936,17 @@ pub(crate) fn register_upright(
     register_upright_inner(page, scan, options, true)
 }
 
+/// A page with extra structural fiducial marks (beyond the 4 outer corners)
+/// should not accept a corner-registered match missing 2+ marks (e.g. a
+/// 4-corner reverse side matching a 6-mark front template). Single
+/// folded-corner sheets only miss 1 mark and remain accepted.
+fn has_enough_marks(page: &Page, registration: &Registration, enforce_extra_marks: bool) -> bool {
+    !(enforce_extra_marks
+        && registration.mode == AlignmentMode::CornerRegistered
+        && page.marks.len() >= 5
+        && registration.image_points.len() + 2 <= page.marks.len())
+}
+
 fn register_upright_inner(
     page: &Page,
     scan: &Gray,
@@ -943,29 +954,60 @@ fn register_upright_inner(
     enforce_extra_marks: bool,
 ) -> Result<Registration> {
     let registration = match register_by_marks(page, scan, options) {
-        Ok(registration) => Ok(registration),
+        Ok(registration) if has_enough_marks(page, &registration, enforce_extra_marks) => {
+            Ok(registration)
+        }
+        Ok(registration) => {
+            // A scaled/shifted multi-mark sheet can match only a subset of its
+            // marks locally (e.g. 3 of 6); retry globally for a full mark
+            // consensus, but never fall back to translation-only content
+            // alignment (which could accept a 4-corner reverse page).
+            if let Some(global) =
+                register_by_global_marks(page, scan, options, enforce_extra_marks, &[0.55, 0.40])
+            {
+                Ok(global)
+            } else {
+                Err(Error::Registration(format!(
+                    "matched only {} of {} declared registration marks",
+                    registration.image_points.len(),
+                    page.marks.len()
+                )))
+            }
+        }
         Err(mark_error) => {
-            if let Some(registration) = register_by_global_marks(page, scan, options) {
+            if let Some(registration) =
+                register_by_global_marks(page, scan, options, enforce_extra_marks, &[0.55])
+            {
                 Ok(registration)
             } else {
-                match register_by_content(page, scan, options) {
-                    Ok(shifted) => {
-                        Ok(register_by_marks_from(page, scan, &shifted, options).unwrap_or(shifted))
+                let content_fallback = register_by_content(page, scan, options).ok().map(|shifted| {
+                    register_by_marks_from(page, scan, &shifted, options).unwrap_or(shifted)
+                });
+                match content_fallback {
+                    Some(reg)
+                        if reg.mode == AlignmentMode::CornerRegistered
+                            && has_enough_marks(page, &reg, enforce_extra_marks) =>
+                    {
+                        Ok(reg)
                     }
-                    Err(_) => Err(mark_error),
+                    other => {
+                        if let Some(registration) = register_by_global_marks(
+                            page,
+                            scan,
+                            options,
+                            enforce_extra_marks,
+                            &[0.40],
+                        ) {
+                            Ok(registration)
+                        } else {
+                            other.ok_or(mark_error)
+                        }
+                    }
                 }
             }
         }
     }?;
-    // A page with extra structural fiducial marks (beyond the 4 outer corners)
-    // should not accept a scan missing 2+ marks (e.g. a 4-corner reverse side
-    // matching a 6-mark front template). Single folded-corner sheets only miss
-    // 1 mark and remain accepted.
-    if enforce_extra_marks
-        && registration.mode == AlignmentMode::CornerRegistered
-        && page.marks.len() >= 5
-        && registration.image_points.len() + 2 <= page.marks.len()
-    {
+    if !has_enough_marks(page, &registration, enforce_extra_marks) {
         return Err(Error::Registration(format!(
             "matched only {} of {} declared registration marks",
             registration.image_points.len(),
@@ -1008,6 +1050,8 @@ fn register_by_global_marks(
     page: &Page,
     scan: &Gray,
     options: DetectOptions,
+    enforce_extra_marks: bool,
+    probe_ratios: &[f64],
 ) -> Option<Registration> {
     let corners: Vec<Corner> = page
         .marks
@@ -1071,16 +1115,75 @@ fn register_by_global_marks(
         }
     }
 
+    // Pick up to two widest-separated template corner pairs (the two diagonals
+    // of a 4-corner sheet) so a folded corner still leaves one intact pair.
+    let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+    for i in 0..corners.len() {
+        for j in (i + 1)..corners.len() {
+            pairs.push((i, j, corners[i].point.distance(corners[j].point)));
+        }
+    }
+    pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let mut anchor_pairs: Vec<(usize, usize)> = Vec::new();
+    for (i, j, _) in pairs {
+        if anchor_pairs.is_empty()
+            || anchor_pairs
+                .iter()
+                .all(|&(a, b)| a != i && a != j && b != i && b != j)
+        {
+            anchor_pairs.push((i, j));
+            if anchor_pairs.len() == 2 {
+                break;
+            }
+        }
+    }
+
+    for &probe_ratio in probe_ratios {
+        if let Some(reg) = register_by_global_marks_probe(
+            page,
+            scan,
+            options,
+            enforce_extra_marks,
+            &corners,
+            &anchor_pairs,
+            mark_size,
+            probe_ratio,
+            &int2,
+            w2,
+            h2,
+            stride2,
+        ) {
+            return Some(reg);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_by_global_marks_probe(
+    page: &Page,
+    scan: &Gray,
+    options: DetectOptions,
+    enforce_extra_marks: bool,
+    corners: &[Corner<'_>],
+    anchor_pairs: &[(usize, usize)],
+    mark_size: f64,
+    probe_ratio: f64,
+    int2: &[u32],
+    w2: usize,
+    h2: usize,
+    stride2: usize,
+) -> Option<Registration> {
     let rect_sum = |x0: usize, y0: usize, x1: usize, y1: usize| -> u32 {
         int2[y1 * stride2 + x1] + int2[y0 * stride2 + x0]
             - int2[y0 * stride2 + x1]
             - int2[y1 * stride2 + x0]
     };
 
-    // Inner probe box sized to ~55% of nominal mark size at 2x scale so marks
-    // scaled down to ~0.65x still fill it completely; outer ring rejects large
-    // dark scanner borders and dense text blocks.
-    let probe = ((mark_size * 0.55) / 2.0).round().clamp(4.0, 20.0) as usize;
+    // Inner probe box sized to `probe_ratio` of nominal mark size at 2x scale
+    // so scaled marks still fill it completely; outer ring rejects large dark
+    // scanner borders and dense text blocks.
+    let probe = ((mark_size * probe_ratio) / 2.0).round().clamp(4.0, 20.0) as usize;
     let outer_pad = (probe * 2).max(6);
     if w2 <= probe + outer_pad * 2 || h2 <= probe + outer_pad * 2 {
         return None;
@@ -1144,32 +1247,9 @@ fn register_by_global_marks(
         return None;
     }
 
-    // Pick up to two widest-separated template corner pairs (the two diagonals
-    // of a 4-corner sheet) so a folded corner still leaves one intact pair.
-    let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
-    for i in 0..corners.len() {
-        for j in (i + 1)..corners.len() {
-            pairs.push((i, j, corners[i].point.distance(corners[j].point)));
-        }
-    }
-    pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
-    let mut anchor_pairs: Vec<(usize, usize)> = Vec::new();
-    for (i, j, _) in pairs {
-        if anchor_pairs.is_empty()
-            || anchor_pairs
-                .iter()
-                .all(|&(a, b)| a != i && a != j && b != i && b != j)
-        {
-            anchor_pairs.push((i, j));
-            if anchor_pairs.len() == 2 {
-                break;
-            }
-        }
-    }
-
     let max_rot_rad = 15.0f64.to_radians();
     let mut best_guesses: Vec<(usize, f64, Homography)> = Vec::new();
-    for &(ai, bi) in &anchor_pairs {
+    for &(ai, bi) in anchor_pairs {
         let ta = corners[ai].point;
         let tb = corners[bi].point;
         let d_tpl = ta.distance(tb);
@@ -1201,7 +1281,7 @@ fn register_by_global_marks(
                 let tol = (mark_size * scale * 1.6).max(28.0);
                 let mut matched = 0usize;
                 let mut err_sum = 0.0f64;
-                for corner in &corners {
+                for corner in corners {
                     let pred = guess.apply(corner.point);
                     if let Some(d) = candidates
                         .iter()
@@ -1236,22 +1316,24 @@ fn register_by_global_marks(
             continue;
         }
         tried_origins.push(origin);
-        let mut found = locate_all(scan, &corners, &guess, options);
+        let mut found = locate_all(scan, corners, &guess, options);
         if found.iter().filter(|p| p.is_some()).count() < 3 {
             continue;
         }
-        if !on_ink(scan, &corners, &found, &guess, options) {
+        if !on_ink(scan, corners, &found, &guess, options) {
             continue;
         }
-        let Ok(coherent) = fit_consistent(&corners, &mut found) else {
+        let Ok(coherent) = fit_consistent(corners, &mut found) else {
             continue;
         };
-        let mut refined = refine_from(scan, &corners, &coherent, &found, options);
-        let Ok(best) = fit_consistent(&corners, &mut refined) else {
+        let mut refined = refine_from(scan, corners, &coherent, &found, options);
+        let Ok(best) = fit_consistent(corners, &mut refined) else {
             continue;
         };
-        if let Ok(reg) = finish_from(&corners, best) {
-            return Some(reg);
+        if let Ok(reg) = finish_from(corners, best) {
+            if has_enough_marks(page, &reg, enforce_extra_marks) {
+                return Some(reg);
+            }
         }
     }
     None
