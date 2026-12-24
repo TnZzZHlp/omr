@@ -7,6 +7,7 @@
 use crate::error::{Error, Result};
 use crate::geometry::{Homography, Point, Rect};
 use crate::gray::Gray;
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use std::cell::Cell;
 
@@ -265,6 +266,7 @@ pub fn decode_block_with_mode(
                 }
             }
         };
+        #[cfg(feature = "parallel")]
         if rows * cols >= 24_000 {
             ink.par_chunks_mut(cols)
                 .enumerate()
@@ -273,6 +275,8 @@ pub fn decode_block_with_mode(
         } else {
             ink.chunks_mut(cols).enumerate().for_each(fill_row);
         }
+        #[cfg(not(feature = "parallel"))]
+        ink.chunks_mut(cols).enumerate().for_each(fill_row);
 
         if mode == BarcodeMode::QrOnly {
             return decode_qr(ink, cols, rows)

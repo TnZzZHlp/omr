@@ -14,6 +14,7 @@ use crate::recognize::Options;
 use crate::registration::{self, Registration};
 use crate::template::{Page, Template};
 use image::{DynamicImage, GrayImage, RgbImage};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 /// Default margin (in template pixels) kept outside the registration marks and
@@ -153,7 +154,11 @@ pub fn rectify_gray(
     let is_affine = transform.is_affine();
 
     let mut out = vec![background; out_w * out_h];
-    out.par_chunks_mut(out_w)
+    #[cfg(feature = "parallel")]
+    let out_rows = out.par_chunks_mut(out_w);
+    #[cfg(not(feature = "parallel"))]
+    let out_rows = out.chunks_mut(out_w);
+    out_rows
         .enumerate()
         .for_each(|(oy, row)| {
             let ty = crop.y0 + (oy as f64 + 0.5) * inv_scale;
@@ -218,7 +223,11 @@ pub fn rectify_rgb(
 
     let row_bytes = out_w * 3;
     let mut out = vec![0u8; row_bytes * out_h];
-    out.par_chunks_mut(row_bytes)
+    #[cfg(feature = "parallel")]
+    let out_rows = out.par_chunks_mut(row_bytes);
+    #[cfg(not(feature = "parallel"))]
+    let out_rows = out.chunks_mut(row_bytes);
+    out_rows
         .enumerate()
         .for_each(|(oy, row)| {
             let ty = crop.y0 + (oy as f64 + 0.5) * inv_scale;

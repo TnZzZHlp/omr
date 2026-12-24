@@ -17,6 +17,7 @@
 use crate::geometry::{Homography, Point, Rect};
 use crate::gray::Gray;
 use crate::template::Block;
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -828,9 +829,15 @@ pub fn measure_group(
             .map(|cell| sample_patch_sized(scan, transform, cell.rect, PATCH_W, lattice_h))
             .collect()
     };
+    #[cfg(feature = "parallel")]
     let patches: Vec<Vec<Patch>> = if total_cells >= 24 && siblings.len() >= 4 {
         siblings.par_iter().map(sample_row).collect()
     } else {
+        siblings.iter().map(sample_row).collect()
+    };
+    #[cfg(not(feature = "parallel"))]
+    let patches: Vec<Vec<Patch>> = {
+        let _ = total_cells;
         siblings.iter().map(sample_row).collect()
     };
 

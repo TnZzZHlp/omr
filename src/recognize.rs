@@ -7,6 +7,7 @@ use crate::geometry::{Homography, Rect};
 use crate::gray::Gray;
 use crate::registration::{self, AlignmentMode, DetectOptions, Registration};
 use crate::template::{Block, BlockKind, Page, Template};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::Serialize;
 
@@ -37,8 +38,10 @@ impl Default for ScanControls {
     }
 }
 
+#[cfg(feature = "parallel")]
 pub struct RecognitionPool(rayon::ThreadPool);
 
+#[cfg(feature = "parallel")]
 impl RecognitionPool {
     pub fn new(threads: usize) -> std::result::Result<Self, rayon::ThreadPoolBuildError> {
         rayon::ThreadPoolBuilder::new()
@@ -454,6 +457,7 @@ fn read_page_with_mode(
     let active_stages =
         usize::from(has_questions) + usize::from(has_digits) + usize::from(barcode_block.is_some());
 
+    #[cfg(feature = "parallel")]
     let (measured, candidate_number, barcode) = if active_stages >= 2 {
         let (measured, (candidate_number, barcode)) = rayon::join(
             || {
@@ -495,6 +499,24 @@ fn read_page_with_mode(
         );
         (measured, candidate_number, barcode)
     } else {
+        let measured = if has_questions {
+            measure_questions(scan, response_transform, &question_blocks, options)
+        } else {
+            Vec::new()
+        };
+        let cand = if has_digits {
+            read_candidate_number(page, scan, response_transform, options)
+        } else {
+            None
+        };
+        let bar = barcode_block.and_then(|block| {
+            barcode::decode_block_with_mode(scan, transform, block.area, barcode_mode).ok()
+        });
+        (measured, cand, bar)
+    };
+    #[cfg(not(feature = "parallel"))]
+    let (measured, candidate_number, barcode) = {
+        let _ = active_stages;
         let measured = if has_questions {
             measure_questions(scan, response_transform, &question_blocks, options)
         } else {
@@ -829,8 +851,11 @@ fn measure_questions_with_grouping(
 
     let mut measured = vec![Vec::new(); blocks.len()];
     if groups.len() > 1 {
-        let group_results: Vec<Vec<(usize, Vec<CellMeasure>)>> = groups
-            .par_iter()
+        #[cfg(feature = "parallel")]
+        let groups_iter = groups.par_iter();
+        #[cfg(not(feature = "parallel"))]
+        let groups_iter = groups.iter();
+        let group_results: Vec<Vec<(usize, Vec<CellMeasure>)>> = groups_iter
             .map(|members| {
                 let siblings: Vec<&Block> = members.iter().map(|&i| blocks[i]).collect();
                 if siblings.len() >= 3 {

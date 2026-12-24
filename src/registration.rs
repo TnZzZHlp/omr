@@ -36,6 +36,7 @@ use crate::error::{Error, Result};
 use crate::geometry::{Homography, Point, Rect};
 use crate::gray::Gray;
 use crate::template::{Block, BlockKind, Gray2, Page};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
 
@@ -310,8 +311,11 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
         let int2 = &mut scratch[..needed2];
 
         const BAND2: usize = 32;
-        int2[stride2..]
-            .par_chunks_mut(stride2 * BAND2)
+        #[cfg(feature = "parallel")]
+        let band2_iter = int2[stride2..].par_chunks_mut(stride2 * BAND2);
+        #[cfg(not(feature = "parallel"))]
+        let band2_iter = int2[stride2..].chunks_mut(stride2 * BAND2);
+        band2_iter
             .enumerate()
             .for_each(|(band, band_rows)| {
                 let y0 = band * BAND2;
@@ -395,8 +399,11 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
         let rows: Vec<i32> = (-span..=span).step_by(coarse as usize).collect();
         let w2_i32 = w2 as i32;
         let h2_i32 = h2 as i32;
-        let mut top_coarse: Vec<(f64, i32, i32)> = rows
-            .par_iter()
+        #[cfg(feature = "parallel")]
+        let rows_iter = rows.par_iter();
+        #[cfg(not(feature = "parallel"))]
+        let rows_iter = rows.iter();
+        let mut top_coarse: Vec<(f64, i32, i32)> = rows_iter
             .filter_map(|&dy| {
                 let dy2 = dy >> 1;
                 struct RowBlock2 {
@@ -574,8 +581,11 @@ fn register_by_content(page: &Page, scan: &Gray, _options: DetectOptions) -> Res
             let vw = vx1 - vx0;
 
             const RBAND: usize = 64;
-            rint[rstride..]
-                .par_chunks_mut(rstride * RBAND)
+            #[cfg(feature = "parallel")]
+            let rband_iter = rint[rstride..].par_chunks_mut(rstride * RBAND);
+            #[cfg(not(feature = "parallel"))]
+            let rband_iter = rint[rstride..].chunks_mut(rstride * RBAND);
+            rband_iter
                 .enumerate()
                 .for_each(|(band, band_rows)| {
                     let y_start = ry0 + band * RBAND;
@@ -1445,8 +1455,11 @@ fn locate_all(
     options: DetectOptions,
 ) -> Vec<Option<Point>> {
     let scale = coarse_scale(guess);
-    corners
-        .par_iter()
+    #[cfg(feature = "parallel")]
+    let corners_iter = corners.par_iter();
+    #[cfg(not(feature = "parallel"))]
+    let corners_iter = corners.iter();
+    corners_iter
         .map(|corner| {
             let mut search = DarknessSearch::new();
             locate_one(scan, corner, guess, scale, options, &mut search)
@@ -1778,8 +1791,11 @@ fn refine_from(
     options: DetectOptions,
 ) -> Vec<Option<Point>> {
     let three_marks = coherent.image_points.len() == 3;
-    corners
-        .par_iter()
+    #[cfg(feature = "parallel")]
+    let corners_iter = corners.par_iter();
+    #[cfg(not(feature = "parallel"))]
+    let corners_iter = corners.iter();
+    corners_iter
         .enumerate()
         .map(|(index, corner)| {
             let mut search = DarknessSearch::new();

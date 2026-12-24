@@ -1,6 +1,7 @@
 use crate::geometry::{Homography, Point};
 use crate::gray::Gray;
 use crate::template::{BlockKind, Cell, Page};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 pub(crate) fn cell_contrast<'a>(
@@ -335,8 +336,11 @@ pub(crate) fn response_transform(page: &Page, scan: &Gray, corners: &Homography)
         // across cores, then refine +-3 around any coarse point that could beat
         // original + MIN_CONTRAST_GAIN.
         let coarse_dys = [-12i32, -8, -4, 4, 8, 12];
-        let coarse_non_zero: Vec<(f64, i32)> = coarse_dys
-            .par_iter()
+        #[cfg(feature = "parallel")]
+        let coarse_iter = coarse_dys.par_iter();
+        #[cfg(not(feature = "parallel"))]
+        let coarse_iter = coarse_dys.iter();
+        let coarse_non_zero: Vec<(f64, i32)> = coarse_iter
             .map(|&dy| {
                 let transform = shift_rows(corners, f64::from(dy));
                 (cell_contrast(cells.iter().copied(), scan, &transform), dy)

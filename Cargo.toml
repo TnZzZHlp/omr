@@ -5,17 +5,42 @@ edition = "2021"
 rust-version = "1.75"
 description = "Reader for the .mb answer-sheet template format: registration, bubble, mark and barcode recognition"
 
+[features]
+default = ["parallel", "cli"]
+parallel = ["dep:rayon"]
+cli = ["dep:clap", "parallel"]
+
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 encoding_rs = "0.8"
 quick-xml = "0.42"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
-rayon = "1"
+rayon = { version = "1", optional = true }
 png = "0.18"
 serde_json = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"], optional = true }
 rqrr = { version = "0.10.1", default-features = false }
+
+[[bin]]
+name = "omr"
+path = "src/bin/omr.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "omr-batch"
+path = "src/bin/omr-batch.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "omr-crop"
+path = "src/bin/omr-crop.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "snapshot"
+path = "src/bin/snapshot.rs"
+required-features = ["cli"]
 
 [[example]]
 name = "recognize"
