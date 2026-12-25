@@ -818,3 +818,132 @@ fn case_19_strict_darkness_blocks_mark_recovery() {
             .expect("rectification still works with content alignment");
     assert_eq!(registration.mode, omr::AlignmentMode::ContentAligned);
 }
+
+#[test]
+fn case_20_rejects_swapped_pages() {
+    let suite = cases_root().join("20");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    for sample in 1..=3 {
+        for page in 0..2 {
+            let scan = Gray::open(suite.join(format!("data/{sample}/{}.jpg", 2 - page)))
+                .expect("scan loads");
+            assert!(
+                omr::register_scan(&template, page, &scan, None, Options::default()).is_err(),
+                "sample {sample} matched wrong page {page}"
+            );
+        }
+    }
+}
+
+#[test]
+fn case_20_rejects_blank_page() {
+    let suite = cases_root().join("20");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let blank = Gray::new(2288, 1678, vec![255; 2288 * 1678]).expect("blank raster");
+    for page in 0..2 {
+        assert!(omr::register_scan(&template, page, &blank, None, Options::default()).is_err());
+    }
+}
+
+#[test]
+fn case_20_uniform_dark_page_fails_registration() {
+    let suite = cases_root().join("20");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let dark = Gray::new(2288, 1678, vec![0; 2288 * 1678]).expect("black raster");
+    for page in 0..2 {
+        assert!(omr::register_scan(&template, page, &dark, None, Options::default()).is_err());
+    }
+}
+
+#[test]
+fn case_20_clipped_mark_respects_strict_darkness() {
+    let suite = cases_root().join("20");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let scan = Gray::open(suite.join("data/1/1.jpg")).expect("front loads");
+    let mut options = Options::default();
+    options.registration.min_mark_darkness = 220.0;
+    if let Ok(result) = omr::register_scan(&template, 0, &scan, None, options) {
+        assert_ne!(result.registration.mode, omr::AlignmentMode::CornerRegistered);
+    }
+    if let Ok((_, reg)) =
+        omr::rectify_scan(&template, 0, &scan, options, omr::RectifyOptions::default())
+    {
+        assert_ne!(reg.mode, omr::AlignmentMode::CornerRegistered);
+    }
+}
+
+#[test]
+fn single_choice_multiple_marks_returns_darkest_option() {
+    let suite = cases_root().join("1");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let scan = Gray::open(suite.join("data/1/1.jpg")).expect("scan loads");
+    let baseline = omr::register_scan(&template, 0, &scan, None, Options::default())
+        .expect("baseline registers");
+
+    let q_block = template.pages[0]
+        .blocks
+        .iter()
+        .find(|b| b.kind == omr::BlockKind::Question && b.cells.len() >= 2)
+        .expect("template has a single-choice question block");
+
+    let mut pixels = scan.pixels().to_vec();
+    let paint_rect = |pixels: &mut [u8], rect: omr::Rect, inset: f64, gray: u8| {
+        let dx = rect.width() * inset;
+        let dy = rect.height() * inset;
+        let r = omr::Rect::new(rect.x0 + dx, rect.y0 + dy, rect.x1 - dx, rect.y1 - dy);
+        let corners = [
+            baseline.response_transform.apply(Point::new(r.x0, r.y0)),
+            baseline.response_transform.apply(Point::new(r.x1, r.y0)),
+            baseline.response_transform.apply(Point::new(r.x0, r.y1)),
+            baseline.response_transform.apply(Point::new(r.x1, r.y1)),
+        ];
+        let min_x = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+        let max_x = corners.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max).ceil().min((scan.width() - 1) as f64) as usize;
+        let min_y = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
+        let max_y = corners.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max).ceil().min((scan.height() - 1) as f64) as usize;
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                pixels[y * scan.width() + x] = gray;
+            }
+        }
+    };
+
+    // Clear all cells of this question to paper white first.
+    for cell in &q_block.cells {
+        paint_rect(&mut pixels, cell.rect, 0.0, 245);
+    }
+    // Cell 0: wide light smudge with thin paper border (high `solid`, low darkness).
+    paint_rect(&mut pixels, q_block.cells[0].rect, 0.05, 150);
+    // Cell 1: slightly narrower but jet-black mark (lower `solid`, higher darkness).
+    paint_rect(&mut pixels, q_block.cells[1].rect, 0.12, 15);
+
+    let modified = Gray::new(scan.width(), scan.height(), pixels).expect("modified raster");
+    let actual = omr::register_scan(&template, 0, &modified, None, Options::default())
+        .expect("modified scan registers");
+    let sel = actual
+        .selections
+        .iter()
+        .find(|s| s.name == q_block.name)
+        .expect("selection present");
+
+    let score0 = sel
+        .scores
+        .iter()
+        .find(|(l, _)| l == &q_block.cells[0].label)
+        .map(|(_, s)| *s)
+        .expect("cell 0 score");
+    let score1 = sel
+        .scores
+        .iter()
+        .find(|(l, _)| l == &q_block.cells[1].label)
+        .map(|(_, s)| *s)
+        .expect("cell 1 score");
+    assert!(
+        score0 > score1,
+        "expected faint full-box smudge ({score0}) to have larger solid area than narrower dark mark ({score1})"
+    );
+    assert_eq!(sel.selected.as_deref(), Some(q_block.cells[1].label.as_str()));
+    assert_eq!(sel.also_marked, vec![q_block.cells[0].label.clone()]);
+    assert!(sel.needs_review);
+    assert_eq!(sel.reason, Some(omr::fill::ReviewReason::Multiple));
+}

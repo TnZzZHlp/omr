@@ -534,7 +534,7 @@ fn read_page_with_mode(
     };
     let mut selections = Vec::new();
     for (block, cells) in question_blocks.iter().zip(&measured) {
-        let mut s = selection(block, cells, options.decide);
+        let mut s = question_selection(block, cells, options.decide);
         s.confidence *= weight;
         selections.push(s);
     }
@@ -803,7 +803,48 @@ fn measure_questions(
     blocks: &[&Block],
     options: Options,
 ) -> Vec<Vec<CellMeasure>> {
-    measure_questions_with_grouping(scan, transform, blocks, options).0
+    let (mut rows, grouped) = measure_questions_with_grouping(scan, transform, blocks, options);
+    for ((block, row), grouped) in blocks.iter().zip(&mut rows).zip(grouped) {
+        if grouped || !looks_like_printed_row(row, options.decide) {
+            continue;
+        }
+        let shortest = block
+            .cells
+            .iter()
+            .map(|c| c.rect.width().min(c.rect.height()))
+            .fold(f64::INFINITY, f64::min);
+        let erode = (shortest / 3.0).ceil() as usize;
+        if erode > options.measure.erode && erode <= options.measure.erode.saturating_mul(3) {
+            let retry = fill::measure_solo_block(
+                scan,
+                transform,
+                block,
+                MeasureOptions {
+                    erode,
+                    ..options.measure
+                },
+            );
+            if retry
+                .iter()
+                .all(|cell| cell.solid < options.decide.min_score * 0.5)
+            {
+                *row = retry;
+            }
+        }
+    }
+    rows
+}
+
+fn looks_like_printed_row(row: &[CellMeasure], options: DecideOptions) -> bool {
+    if row.len() < 3
+        || row
+            .iter()
+            .any(|c| c.residual >= 0.5 || c.solid >= options.confident_score * 6.0)
+    {
+        return false;
+    }
+    let decision = fill::decide(row, options);
+    decision.reason == Some(ReviewReason::Multiple) && decision.alternates.len() + 1 == row.len()
 }
 
 fn measure_questions_with_grouping(
@@ -953,9 +994,21 @@ fn measure_questions_with_grouping(
     (measured, grouped)
 }
 
-/// Turns measured cells into a `Selection` for one question block.
+/// Turns measured cells into a `Selection` for one single-choice question.
+fn question_selection(block: &Block, cells: &[CellMeasure], options: DecideOptions) -> Selection {
+    selection_from_decision(block, cells, fill::decide_single_choice(cells, options))
+}
+
+/// Turns measured cells into a `Selection` using the base area-ranked decision.
 fn selection(block: &Block, cells: &[CellMeasure], options: DecideOptions) -> Selection {
-    let decision = fill::decide(cells, options);
+    selection_from_decision(block, cells, fill::decide(cells, options))
+}
+
+fn selection_from_decision(
+    block: &Block,
+    cells: &[CellMeasure],
+    decision: fill::Decision,
+) -> Selection {
     Selection {
         question: block.question,
         name: block.name.clone(),
@@ -974,5 +1027,30 @@ fn selection(block: &Block, cells: &[CellMeasure], options: DecideOptions) -> Se
         confidence: decision.confidence,
         needs_review: decision.needs_review,
         reason: decision.reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_double_mark_is_not_uniform_print() {
+        let mut row = vec![
+            CellMeasure {
+                residual: 0.3,
+                solid: 0.18,
+                mean_level: 190.0,
+                darkness: 65.0,
+            };
+            4
+        ];
+        let options = DecideOptions::default();
+        assert!(looks_like_printed_row(&row, options));
+        for cell in &mut row[2..] {
+            cell.solid = 0.03;
+        }
+        assert_eq!(fill::decide(&row, options).reason, Some(ReviewReason::Multiple));
+        assert!(!looks_like_printed_row(&row, options));
     }
 }

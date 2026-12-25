@@ -853,11 +853,20 @@ pub(crate) fn register_candidate(
     options: DetectOptions,
     check_back_flip: bool,
 ) -> Result<Registration> {
-    if check_back_flip {
-        register_inner(page, scan, options, false)
-    } else {
-        register_upright_inner(page, scan, options, false)
-    }
+    let attempt = |enforce| {
+        if check_back_flip {
+            register_inner(page, scan, options, enforce)
+        } else {
+            register_upright_inner(page, scan, options, enforce)
+        }
+    };
+    attempt(true).or_else(|error| {
+        if page.marks.len() >= 5 {
+            attempt(false)
+        } else {
+            Err(error)
+        }
+    })
 }
 
 fn register_pair_inner(
@@ -1316,6 +1325,7 @@ fn register_by_global_marks_probe(
 
     // Try up to 4 distinct top guesses through the full mark refinement &
     // plausibility pipeline.
+    let mut clipped = None;
     let mut tried_origins: Vec<Point> = Vec::new();
     for (_, _, guess) in best_guesses {
         if tried_origins.len() >= 4 {
@@ -1333,6 +1343,9 @@ fn register_by_global_marks_probe(
         if !on_ink(scan, corners, &found, &guess, options) {
             continue;
         }
+        if clipped.is_none() {
+            clipped = clipped_mark_fit(page, scan, corners, &found, &guess, options);
+        }
         let Ok(coherent) = fit_consistent(corners, &mut found) else {
             continue;
         };
@@ -1344,6 +1357,67 @@ fn register_by_global_marks_probe(
             if has_enough_marks(page, &reg, enforce_extra_marks) {
                 return Some(reg);
             }
+        }
+    }
+    clipped
+}
+
+fn clipped_mark_fit(
+    page: &Page,
+    scan: &Gray,
+    corners: &[Corner],
+    found: &[Option<Point>],
+    guess: &Homography,
+    options: DetectOptions,
+) -> Option<Registration> {
+    if corners.len() < 6 || !has_answer_cells(page) {
+        return None;
+    }
+    let scale = coarse_scale(guess);
+    for (skip, corner) in corners.iter().enumerate() {
+        let radius = corner.size * scale;
+        let near_edge = |p: Point, margin: f64| {
+            p.x.min(p.y)
+                .min(scan.width() as f64 - p.x)
+                .min(scan.height() as f64 - p.y)
+                < margin
+        };
+        if !near_edge(guess.apply(corner.point), radius * 2.0) {
+            continue;
+        }
+        let (src, dst): (Vec<_>, Vec<_>) = corners
+            .iter()
+            .zip(found)
+            .enumerate()
+            .filter_map(|(i, (c, hit))| {
+                let p = (*hit)?;
+                let size = c.size * scale;
+                (i != skip
+                    && p.distance(guess.apply(c.point)) <= size * 2.0
+                    && mark_ink(scan, p, size) >= options.min_mark_darkness)
+                    .then_some((c.point, p))
+            })
+            .unzip();
+        if src.len() + 1 != corners.len() {
+            continue;
+        }
+        let Ok(transform) = Homography::fit(&src, &dst) else {
+            continue;
+        };
+        let predicted = transform.apply(corner.point);
+        if !near_edge(predicted, radius * 0.5)
+            || predicted.distance(guess.apply(corner.point)) > radius * 2.0
+        {
+            continue;
+        }
+        let Ok(reg) = finish(transform, src, dst) else {
+            continue;
+        };
+        if !reg.is_implausible(radius)
+            && reg.max_residual < radius * 0.2
+            && crate::orientation::layout_score(page, scan, &transform) > 10.0
+        {
+            return Some(reg);
         }
     }
     None

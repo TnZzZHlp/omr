@@ -37,6 +37,9 @@ pub struct CellMeasure {
     pub solid: f64,
     /// Mean level of the cell, kept for diagnostics.
     pub mean_level: f64,
+    /// Average darkening relative to the column baseline (or white paper for
+    /// solo cells), in gray levels (0..255); higher means darker ink.
+    pub darkness: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -688,6 +691,7 @@ fn measure_against_shifted(
     let width = PATCH_W;
     let height = len / width.max(1);
     let erode_size = options.erode.max(1);
+    let darkness = (baseline.mean() - patch.mean()).max(0.0);
     if width <= 64 && height <= 128 && width * height == len {
         let mut rows = [0u64; 128];
         let mut residual_cnt = 0usize;
@@ -711,6 +715,7 @@ fn measure_against_shifted(
             residual: residual_cnt as f64 / total,
             solid: solid_cnt as f64 / total,
             mean_level: patch.mean(),
+            darkness,
         };
     }
     let margin = options.ink_margin as f32;
@@ -728,6 +733,7 @@ fn measure_against_shifted(
         residual: mask.iter().filter(|v| **v).count() as f64 / total,
         solid: solid.iter().filter(|v| **v).count() as f64 / total,
         mean_level: patch.mean(),
+        darkness,
     }
 }
 
@@ -743,6 +749,7 @@ fn measure_patch_with_paper(patch: &Patch, paper: f32, options: MeasureOptions) 
     let len = patch.values.len();
     let total = len.max(1) as f64;
     let erode_size = options.erode.max(1);
+    let darkness = (255.0 - patch.mean()).max(0.0);
     if patch.width <= 64 && patch.height <= 128 && patch.width * patch.height == len {
         let mut rows = [0u64; 128];
         let mut residual_cnt = 0usize;
@@ -763,6 +770,7 @@ fn measure_patch_with_paper(patch: &Patch, paper: f32, options: MeasureOptions) 
             residual: residual_cnt as f64 / total,
             solid: solid_cnt as f64 / total,
             mean_level: patch.mean(),
+            darkness,
         };
     }
     let mask: Vec<bool> = patch.values.iter().map(|v| *v < cutoff).collect();
@@ -771,6 +779,7 @@ fn measure_patch_with_paper(patch: &Patch, paper: f32, options: MeasureOptions) 
         residual: mask.iter().filter(|v| **v).count() as f64 / total,
         solid: solid.iter().filter(|v| **v).count() as f64 / total,
         mean_level: patch.mean(),
+        darkness,
     }
 }
 
@@ -1103,6 +1112,37 @@ pub fn decide(cells: &[CellMeasure], options: DecideOptions) -> Decision {
     }
 }
 
+/// Decides a single-choice question (`BlockKind::Question`).
+///
+/// Behaves identically to [`decide`] for blank, faint, and single-mark rows.
+/// When multiple cells are genuinely marked (`ReviewReason::Multiple` with a
+/// non-`None` winner), ranks the marked candidates by ink darkness so the
+/// darkest mark becomes `best` while keeping `alternates` (darkest first) and
+/// `needs_review = true` for human review.
+pub fn decide_single_choice(cells: &[CellMeasure], options: DecideOptions) -> Decision {
+    let mut decision = decide(cells, options);
+    if decision.reason == Some(ReviewReason::Multiple) {
+        if let Some(best_idx) = decision.best {
+            if !decision.alternates.is_empty() {
+                let mut marked = Vec::with_capacity(1 + decision.alternates.len());
+                marked.push(best_idx);
+                marked.extend_from_slice(&decision.alternates);
+                marked.sort_by(|&a, &b| {
+                    cells[b]
+                        .darkness
+                        .total_cmp(&cells[a].darkness)
+                        .then_with(|| cells[a].mean_level.total_cmp(&cells[b].mean_level))
+                        .then_with(|| cells[b].solid.total_cmp(&cells[a].solid))
+                        .then_with(|| a.cmp(&b))
+                });
+                decision.best = Some(marked[0]);
+                decision.alternates = marked[1..].to_vec();
+            }
+        }
+    }
+    decision
+}
+
 /// Binary erosion with a square structuring element of `size` px applied
 /// from every side. Thin printed strokes do not survive it; a pencil mark
 /// does. Erosion runs on the eroded map only (no iterative passes).
@@ -1130,4 +1170,72 @@ pub fn erode(mask: &[bool], width: usize, height: usize, size: usize) -> Vec<boo
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cell(solid: f64, mean_level: f64, darkness: f64) -> CellMeasure {
+        CellMeasure {
+            residual: solid,
+            solid,
+            mean_level,
+            darkness,
+        }
+    }
+
+    #[test]
+    fn single_choice_multiple_picks_darkest_over_wider_faint_mark() {
+        let cells = vec![
+            cell(0.72, 165.0, 45.0),  // A: wider faint smudge
+            cell(0.55, 60.0, 150.0),  // B: darker mark
+            cell(0.01, 210.0, 1.0),   // C: blank
+            cell(0.01, 210.0, 1.0),   // D: blank
+        ];
+        let options = DecideOptions::default();
+
+        // Base `decide` still ranks by `solid` (keeps PNO/KSH unchanged).
+        let base = decide(&cells, options);
+        assert_eq!(base.best, Some(0));
+        assert_eq!(base.alternates, vec![1]);
+        assert_eq!(base.reason, Some(ReviewReason::Multiple));
+        assert!(base.needs_review);
+
+        // Single-choice picks the darkest marked cell (B) and keeps A in alternates.
+        let single = decide_single_choice(&cells, options);
+        assert_eq!(single.best, Some(1));
+        assert_eq!(single.alternates, vec![0]);
+        assert_eq!(single.reason, Some(ReviewReason::Multiple));
+        assert!(single.needs_review);
+    }
+
+    #[test]
+    fn single_choice_three_way_multiple_orders_darkest_first() {
+        let cells = vec![
+            cell(0.70, 160.0, 50.0),  // A: lightest of the three
+            cell(0.50, 50.0, 160.0),  // B: darkest
+            cell(0.60, 100.0, 110.0), // C: middle
+            cell(0.00, 210.0, 0.0),   // D: blank
+        ];
+        let single = decide_single_choice(&cells, DecideOptions::default());
+        assert_eq!(single.best, Some(1));
+        assert_eq!(single.alternates, vec![2, 0]);
+        assert_eq!(single.reason, Some(ReviewReason::Multiple));
+        assert!(single.needs_review);
+    }
+
+    #[test]
+    fn single_choice_unconvincing_blank_row_stays_none() {
+        let cells = vec![
+            cell(0.16, 195.0, 15.0),
+            cell(0.15, 190.0, 20.0),
+            cell(0.14, 196.0, 14.0),
+            cell(0.14, 194.0, 16.0),
+        ];
+        let single = decide_single_choice(&cells, DecideOptions::default());
+        assert_eq!(single.best, None);
+        assert_eq!(single.reason, Some(ReviewReason::Multiple));
+        assert!(single.needs_review);
+    }
 }
