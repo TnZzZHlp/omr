@@ -78,55 +78,105 @@ for selection in &result.selections {
 
 ## 命令行
 
-`omr` 读取扫描件并输出一张标注图。
+所有命令行功能整合在同一个 `omr` 可执行文件中，通过子命令区分：
+
+| 子命令 | 用途 |
+| --- | --- |
+| `omr scan` | 单张扫描件识别、绘制标注图与基于模板的纠偏裁剪 |
+| `omr batch` | 递归扫描目录并行批量识别与纠偏裁剪 |
+| `omr check` | 无模板检测四角黑标是否完整，定位单个缺角 |
+| `omr crop` | 无模板自动四角黑标纠偏与裁剪（支持单图或目录并行） |
+| `omr snapshot` | 重新生成测试语料的 JSON 快照与 PNG 标注预览 |
+| `omr bench` | 运行测试语料识别与解码性能基准测试 |
+
+### 单张识别（`omr scan`）
+
+`omr scan` 读取单张扫描件并输出标注图（可选同时或仅输出纠偏裁剪图）。
 
 ```text
-cargo run --release --bin omr -- tests/01/1.mb tests/01/data/1/1.jpg
-cargo run --release --bin omr -- tests/01/1.mb tests/01/data/1/2.jpg -p 1 -o out.png
+cargo run --release --bin omr -- scan tests/01/1.mb tests/01/data/1/1.jpg
+cargo run --release --bin omr -- scan tests/01/1.mb tests/01/data/1/2.jpg -p 1 -o out.png
 ```
 
 ```text
-usage: omr <template.mb> <scan.jpg> [options]
+usage: omr scan <template.mb|.json> <scan.jpg> [options]
 
 options:
-  -p, --page <n>        模板页序号，从 0 计（默认 0）
-  -o, --out <path>      输出图像，默认 <scan>.annotated.png
-      --crop <rect>     扫描件像素坐标 x0,y0,x1,y1，用于双页合扫
-      --scale <n>       标签与线条缩放（默认 2）
-      --no-cells        不勾画每个选项单元格
-      --no-registration 不绘制拟合出的页角
-      --json            在 stdout 打印 JSON 读数
+  -p, --page <n>            模板页序号，从 0 计（默认 0）
+  -o, --out <path>          输出标注图像，默认 <scan>.annotated.png
+      --rectify <path>      输出纠偏裁剪图到指定路径
+      --in-place            原地覆盖保存纠偏裁剪图
+  -b, --backup              原地替换并将原图备份为 <scan>.bak
+      --rectify-only        跳过标注图输出（需配合 --rectify/--in-place/--backup）
+      --crop-mode <mode>    marks（默认）或 page
+      --margin <px>         --crop-mode marks 的模板空间边距（默认 40）
+      --native-scale        保留扫描件原始比例而非 1:1 模板比例
+      --crop <rect>         扫描件像素坐标 x0,y0,x1,y1，用于双页合扫
+      --scale <n>           标签与线条缩放（默认 2）
+      --no-cells            不勾画每个选项单元格
+      --no-registration     不绘制拟合出的页角
+      --json                在 stdout 打印 JSON 读数
 ```
 
 标注图显示拟合的页角、每个选项单元格、绿色或琥珀色标出的选中项、红色的竞争
 涂点，以及考号、页码和缺考状态。读数同时打印到 stderr。
 
-## 批量识别
+### 批量识别（`omr batch`）
 
-`omr-batch` 递归找出目录下所有图片，用同一份模板并行识别：
+`omr batch` 递归找出目录下所有图片，用同一份模板并行识别：
 
 ```text
-cargo run --release --bin omr-batch -- tests/cases/6/5.mb scans/ -o out/
+cargo run --release --bin omr -- batch tests/cases/6/5.mb scans/ -o out/
 ```
 
 ```text
-usage: omr-batch <template.mb> <directory> [options]
+usage: omr batch <template.mb|.json> <directory> [options]
 
 options:
-  -p, --page <n>        模板页序号，从 0 计（默认 0）
-  -o, --out <dir>       标注图输出目录，按输入目录结构镜像存放；不传则不写图
-  -j, --jobs <n>        工作线程数（默认全部核心）
-      --scale <n>       标签与线条缩放（默认 2）
-      --no-cells        不勾画每个选项单元格
-      --no-registration 不绘制拟合出的页角
-      --json            在 stdout 打印每张扫描的 JSON（NDJSON，每行一条）
-      --fail-fast       出现失败后不再调度新的扫描
+  -p, --page <n|auto>       模板页序号（默认 0），或 auto 自动匹配页码
+  -o, --out <dir>           标注图输出目录，按输入目录结构镜像存放；不传则不写图
+      --rectify-out <dir>   纠偏裁剪图输出目录（按输入目录镜像）
+      --in-place            原地覆盖保存纠偏裁剪图
+  -b, --backup              原地替换并将原图备份为 <file>.bak
+      --only-dir <name>     仅处理指定名称子目录下的图片（忽略大小写）
+      --crop-mode <mode>    marks（默认）或 page
+      --margin <px>         --crop-mode marks 的模板空间边距
+      --native-scale        保留扫描件原始比例
+  -j, --jobs <n>            工作线程数（默认全部核心）
+      --scale <n>           标签与线条缩放（默认 2）
+      --no-cells            不勾画每个选项单元格
+      --no-registration     不绘制拟合出的页角
+      --json                在 stdout 打印每张扫描的 JSON（NDJSON，每行一条）
+      --fail-fast           出现失败后不再调度新的扫描
 ```
 
 逐张结果按路径排序打印到 stdout，汇总打印到 stderr，退出码在全部成功时为
 0、存在失败时为 1。`--json` 打开的 stdout 每行形如
 `{"scan": "…", "result": {…}}` 或 `{"scan": "…", "error": "…"}`，`result`
-与 `omr --json` 的输出结构相同。
+与 `omr scan --json` 的输出结构相同。
+
+### 无模板四角完整性检测（`omr check`）
+
+```bash
+omr check scan.jpg
+omr check scans/ --only-dir data -j 4 --json
+omr check scans/ --expected-span 1540,2230 --tolerance 0.08
+```
+
+单图或递归检查目录中的 JPG、JPEG、PNG。目录默认用初检 `ok` 样本的短边、长边跨度中位数复核整批，避免内侧黑块被误认作外角。适用于同版式、同分辨率的扫描件；混合批次可用 `--no-auto-calibrate` 关闭。`--only-dir <name>` 限定同名目录及其子目录，`-j/--jobs` 设置并行线程数。
+
+`--expected-span W,H` 指定左右、上下角标中心间距（像素），允许宽高互换，优先于自动学习。`--tolerance` 为相对误差上限（默认 0.08）。无基准时，两边跨度至少达到对应图像尺寸的 `--min-span-ratio`（默认 0.45）。
+
+`--json` 每张图输出一行 JSON。`ok` 表示四角完整，`single_corner_missing` 给出图像中的缺角方位和推算中心 `expected_missing`，`multi_corner_missing` 表示不足以可靠定位，`error` 表示读图失败。全部 `ok` 退出码为 0，否则为 1。
+
+### 无模板自动纠偏裁剪（`omr crop`）
+
+`omr crop` 无需模板，自动检测四角黑标并扶正裁剪，支持单图或目录并行处理：
+
+```text
+cargo run --release --bin omr -- crop scans/ -o cropped/
+cargo run --release --bin omr -- crop scan.jpg --in-place --orientation landscape
+```
 
 ## 缺失角标
 
@@ -166,7 +216,7 @@ JSON 中的 `registration.mode` 报告本次读数来自哪条路径：
 详细的数据、耗时构成与调优线索见 [docs/performance.md](docs/performance.md)。
 
 ```text
-cargo run --release --example bench [rounds]
+cargo run --release --bin omr -- bench [rounds]
 ```
 
 报告每张扫描的平均识别耗时、伴随的 JPEG 解码耗时，以及语料中最慢与最快的
@@ -197,7 +247,7 @@ diff 的形式暴露。置信度保留两位小数，无伤大雅的舍入漂移
 有意修改后重新生成全部快照：
 
 ```text
-cargo run --release --bin snapshot
+cargo run --release --bin omr -- snapshot
 ```
 
 它会同时写出 JSON 与图像。用 `--no-draw` 只重写 JSON，传入目录可处理另一套

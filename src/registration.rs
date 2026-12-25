@@ -1753,7 +1753,89 @@ fn register_by_marks(page: &Page, scan: &Gray, options: DetectOptions) -> Result
     let coherent = fit_consistent(&corners, &mut attempt)?;
     let mut refined = refine_from(scan, &corners, &coherent, &attempt, options);
     let best = fit_consistent(&corners, &mut refined)?;
+    let matched = best.image_points.len();
+    let incomplete_back = corners.len() == 4 && matched == 3 && !has_answer_cells(page);
+    if incomplete_back || (matched >= 4 && matched + 2 <= corners.len()) {
+        if let Ok(similarity) =
+            Homography::fit_similarity(&best.template_points, &best.image_points)
+        {
+            let scale = coarse_scale(&similarity);
+            let mut search = DarknessSearch::new();
+            for (corner, point) in corners.iter().zip(&mut refined) {
+                if point.is_some() || corner.patch.is_some() || corner.window.is_some() {
+                    continue;
+                }
+                let predicted = similarity.apply(corner.point);
+                let size = corner.size * scale;
+                let radius = size * 0.4;
+                let bounds =
+                    Rect::new(predicted.x, predicted.y, predicted.x, predicted.y).expand(radius);
+                *point = darkness_mark_in_bounds(scan, bounds, size, options, &mut search).filter(
+                    |&p| {
+                        p.distance(predicted) <= radius
+                            && has_paper_border(scan, p, size, options.min_mark_darkness)
+                            && solid_core(scan, p, size, options.min_mark_darkness)
+                    },
+                );
+            }
+            if refined.iter().all(Option::is_some) {
+                if let Ok(retry) = fit_consistent(&corners, &mut refined) {
+                    if retry.image_points.len() == corners.len()
+                        && (!has_answer_cells(page)
+                            || crate::orientation::layout_score(page, scan, &retry.transform) > 2.0)
+                    {
+                        if let Ok(registration) = finish_from(&corners, retry) {
+                            return Ok(registration);
+                        }
+                    }
+                }
+            }
+        }
+    }
     finish_from(&corners, best)
+}
+
+fn solid_core(scan: &Gray, point: Point, size: f64, minimum: f64) -> bool {
+    let half = (size * 0.18).round().max(1.0) as isize;
+    let mut ink = 0;
+    for y in -half..=half {
+        for x in -half..=half {
+            let pixel = scan.get_signed(point.x.round() as isize + x, point.y.round() as isize + y);
+            if f64::from(255 - pixel) >= minimum.max(DEFAULT_MIN_MARK_DARKNESS) {
+                ink += 1;
+            }
+        }
+    }
+    ink * 5 >= 4 * (2 * half + 1).pow(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solid_core_accepts_solid_rectangle() {
+        let mut pixels = vec![255; 41 * 41];
+        for row in pixels.chunks_exact_mut(41).skip(10).take(21) {
+            row[5..36].fill(0);
+        }
+        let scan = Gray::new(41, 41, pixels).unwrap();
+        assert!(solid_core(&scan, Point::new(20.0, 20.0), 40.0, 40.0));
+    }
+
+    #[test]
+    fn solid_core_rejects_crossing_strokes() {
+        let mut pixels = vec![255; 41 * 41];
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            if (17..24).contains(&(i % 41)) || (17..24).contains(&(i / 41)) {
+                *pixel = 0;
+            }
+        }
+        let scan = Gray::new(41, 41, pixels).unwrap();
+        let center = Point::new(20.0, 20.0);
+        assert!(mark_ink(&scan, center, 40.0) > 40.0);
+        assert!(!solid_core(&scan, center, 40.0, 40.0));
+    }
 }
 
 fn darkness_step(size: f64) -> usize {
@@ -1820,7 +1902,15 @@ fn refine_from(
                 &mut search,
             )
             .filter(|p| p.distance(predicted) <= allowed);
-            hit.or(first[index])
+            hit.filter(|&p| {
+                first[index].is_some()
+                    || corners.len() < 5
+                    || coherent.image_points.len() + 2 > corners.len()
+                    || corner.patch.is_some()
+                    || corner.window.is_some()
+                    || solid_core(scan, p, size, options.min_mark_darkness)
+            })
+            .or(first[index])
         })
         .collect()
 }

@@ -1,20 +1,10 @@
-//! Recognises (and optionally rectifies & crops) every scan in a directory
-//! against one template, in parallel.
-//!
-//! Images are found recursively (`.jpg`/`.jpeg`/`.png`, hidden files and the
-//! tool's own `.annotated.png` outputs excluded) and processed on the rayon
-//! pool. Per-scan results print in path order; the exit code is 0 only when
-//! every scan was read. Failures do not stop the batch unless `--fail-fast`
-//! is given.
-//!
-//! ```text
-//! omr-batch <template.mb|.json> <directory> [-p page] [-o out-dir]
-//!     [--rectify-out dir | --in-place] [--crop-mode marks|page] [--margin px]
-//!     [--native-scale] [--jobs n] [--json] [--scale n] [--no-cells]
-//!     [--no-registration] [--fail-fast]
-//! ```
+//! `omr batch`: recognises (and optionally rectifies & crops) every scan in a
+//! directory against one template, in parallel.
 
-use clap::{Parser, ValueEnum};
+use crate::common::{
+    collect, finish_progress, mirrored_path, render_progress, save_in_place, CropModeArg,
+};
+use clap::Args as ClapArgs;
 use omr::{
     annotate, draw, recognize, rectify, AlignmentMode, CropBounds, Gray, Options, OutputScale,
     Recognition, RectifyOptions, Style, Template,
@@ -22,7 +12,6 @@ use omr::{
 use rayon::prelude::*;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -47,16 +36,8 @@ impl FromStr for PageSpec {
     }
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum CropModeArg {
-    Marks,
-    Page,
-}
-
-/// Recognise and/or rectify every scan in a directory against one template.
-#[derive(Parser)]
-#[command(name = "omr-batch", version, about)]
-struct Args {
+#[derive(ClapArgs)]
+pub struct Args {
     /// Template file (.mb or .json).
     template: PathBuf,
     /// Directory scanned recursively for .jpg/.jpeg/.png images.
@@ -118,24 +99,12 @@ struct Outcome {
 }
 
 impl Outcome {
-    fn ok(&self) -> bool {
+    const fn ok(&self) -> bool {
         self.reason.is_none()
     }
 }
 
-fn main() -> ExitCode {
-    let args = Args::parse();
-    match run(args) {
-        Ok(0) => ExitCode::SUCCESS,
-        Ok(_) => ExitCode::FAILURE,
-        Err(error) => {
-            eprintln!("omr-batch: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn run(args: Args) -> Result<usize, Box<dyn std::error::Error>> {
+pub fn run(args: Args) -> Result<usize, Box<dyn std::error::Error>> {
     if !args.template.is_file() {
         return Err(format!("template not found: {}", args.template.display()).into());
     }
@@ -293,11 +262,10 @@ fn process(
                         reason: Some(format!("template has no page {page_index}")),
                     };
                 };
-                let target_path = if let Some(root) = &args.rectify_out {
-                    rectified_output_path(root, &args.directory, scan)
-                } else {
-                    scan.to_path_buf()
-                };
+                let target_path = args.rectify_out.as_ref().map_or_else(
+                    || scan.to_path_buf(),
+                    |root| rectified_output_path(root, &args.directory, scan),
+                );
                 match rectify::rectify_image_with_transform(
                     dyn_img,
                     page,
@@ -372,6 +340,7 @@ fn process(
 /// Tries every page in `template` and picks the strongest registration,
 /// preferring corner-registered matches with higher mark coverage and lower
 /// residual.
+#[allow(clippy::cast_precision_loss)]
 fn recognize_best_page(template: &Template, image: &Gray) -> omr::Result<Recognition> {
     let mut best: Option<(u8, f64, usize, f64, Recognition)> = None;
     let mut last_err = None;
@@ -405,9 +374,8 @@ fn recognize_best_page(template: &Template, image: &Gray) -> omr::Result<Recogni
 fn output_path(root: &Path, base: &Path, scan: &Path) -> PathBuf {
     let stem = scan
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "scan".to_owned());
-    let relative = scan.strip_prefix(base).unwrap_or(Path::new(&stem));
+        .map_or_else(|| "scan".to_owned(), |s| s.to_string_lossy().into_owned());
+    let relative = scan.strip_prefix(base).unwrap_or_else(|_| Path::new(&stem));
     let target = root.join(relative);
     if let Some(parent) = target.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -417,60 +385,11 @@ fn output_path(root: &Path, base: &Path, scan: &Path) -> PathBuf {
 
 /// `<rectify_out>/<relative path>`, preserving the original filename and format.
 fn rectified_output_path(root: &Path, base: &Path, scan: &Path) -> PathBuf {
-    let fallback = scan
-        .file_name()
-        .map(Path::new)
-        .unwrap_or_else(|| Path::new("scan.png"));
-    let relative = scan.strip_prefix(base).unwrap_or(fallback);
-    let target = root.join(relative);
+    let target = mirrored_path(root, base, scan);
     if let Some(parent) = target.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     target
-}
-
-fn backup_path(target: &Path) -> PathBuf {
-    let mut name = target.as_os_str().to_os_string();
-    name.push(".bak");
-    PathBuf::from(name)
-}
-
-/// Saves `image` to a hidden sibling temp file keeping the original extension,
-/// then atomically replaces `target` (optionally renaming the original to `.bak`).
-fn save_in_place(image: &image::DynamicImage, target: &Path, backup: bool) -> Result<(), String> {
-    let stem = target
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "scan".to_owned());
-    let ext = target
-        .extension()
-        .map(|e| e.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "png".to_owned());
-    let tmp = target.with_file_name(format!(".{stem}.omr-tmp.{ext}"));
-    if let Err(e) = image.save(&tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot write {}: {e}", tmp.display()));
-    }
-    if backup {
-        let bak = backup_path(target);
-        if let Err(e) = std::fs::rename(target, &bak) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!(
-                "cannot backup {} to {}: {e}",
-                target.display(),
-                bak.display()
-            ));
-        }
-        if let Err(e) = std::fs::rename(&tmp, target) {
-            let _ = std::fs::rename(&bak, target);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("cannot replace {}: {e}", target.display()));
-        }
-    } else if let Err(e) = std::fs::rename(&tmp, target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot replace {}: {e}", target.display()));
-    }
-    Ok(())
 }
 
 fn describe(outcome: &Outcome) -> String {
@@ -485,14 +404,12 @@ fn describe(outcome: &Outcome) -> String {
             let barcode = reading
                 .barcode
                 .as_ref()
-                .map(|b| b.text.as_str())
-                .unwrap_or("-");
+                .map_or("-", |b| b.text.as_str());
             let output = outcome
                 .rectified
                 .as_ref()
                 .or(outcome.image.as_ref())
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "-".to_owned());
+                .map_or_else(|| "-".to_owned(), |p| p.display().to_string());
             format!(
                 "{path}: {} {answers} barcode {barcode} review {} -> {output}",
                 reading.registration.mode.as_str(),
@@ -507,93 +424,18 @@ fn describe(outcome: &Outcome) -> String {
 fn json_line(outcome: &Outcome) -> String {
     let scan = outcome.scan.display().to_string();
     match (&outcome.reading, &outcome.reason) {
-        (Some(reading), _) => match &outcome.rectified {
-            Some(rectified) => serde_json::json!({
-                "scan": scan,
-                "rectified": rectified.display().to_string(),
-                "result": reading
-            })
-            .to_string(),
-            None => serde_json::json!({"scan": scan, "result": reading}).to_string(),
-        },
+        (Some(reading), _) => outcome.rectified.as_ref().map_or_else(
+            || serde_json::json!({"scan": scan, "result": reading}).to_string(),
+            |rectified| {
+                serde_json::json!({
+                    "scan": scan,
+                    "rectified": rectified.display().to_string(),
+                    "result": reading
+                })
+                .to_string()
+            },
+        ),
         (None, Some(reason)) => serde_json::json!({"scan": scan, "error": reason}).to_string(),
         (None, None) => serde_json::json!({"scan": scan, "error": "skipped"}).to_string(),
-    }
-}
-
-fn collect(dir: &Path, only_dir: Option<&str>, inside_match: bool, out: &mut Vec<PathBuf>) {
-    let matched = inside_match
-        || only_dir.map_or(true, |target| {
-            dir.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(target))
-        });
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect(&path, only_dir, matched, out);
-        } else if matched && is_scan(&path) {
-            out.push(path);
-        }
-    }
-}
-
-fn is_scan(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    if name.starts_with('.') || name.ends_with(".annotated.png") {
-        return false;
-    }
-    path.extension().is_some_and(|e| {
-        matches!(
-            e.to_ascii_lowercase().to_str(),
-            Some("jpg") | Some("jpeg") | Some("png")
-        )
-    })
-}
-
-fn render_progress(
-    done: usize,
-    total: usize,
-    failed: usize,
-    started: Instant,
-    lock: &Mutex<()>,
-) {
-    const WIDTH: usize = 24;
-    let filled = (done * WIDTH).checked_div(total).unwrap_or(WIDTH);
-    let pct = (done * 100).checked_div(total).unwrap_or(100);
-    let elapsed = started.elapsed().as_secs_f64();
-    let rate = if elapsed > 0.05 && done > 0 {
-        done as f64 / elapsed
-    } else {
-        0.0
-    };
-    let eta = if rate > 0.0 && done < total {
-        ((total - done) as f64 / rate).ceil() as u64
-    } else {
-        0
-    };
-    let ok = done.saturating_sub(failed);
-    if let Ok(_guard) = lock.lock() {
-        let mut err = std::io::stderr().lock();
-        let _ = write!(
-            err,
-            "\r[{}{}] {done}/{total} ({pct:>3}%) ok {ok} fail {failed} | {rate:.1} img/s | ETA {eta}s   ",
-            "#".repeat(filled),
-            "-".repeat(WIDTH - filled),
-        );
-        let _ = err.flush();
-    }
-}
-
-fn finish_progress(lock: &Mutex<()>) {
-    if let Ok(_guard) = lock.lock() {
-        let mut err = std::io::stderr().lock();
-        let _ = writeln!(err);
-        let _ = err.flush();
     }
 }

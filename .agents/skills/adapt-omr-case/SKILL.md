@@ -31,7 +31,7 @@ Follow this workflow when adapting a new answer-sheet test suite under `tests/ca
    for f in tests/cases/<N>/data/*/*; do
      page=$(( $(basename "$f" | sed 's/\..*//') - 1 ))
      echo "=== $f (page $page) ==="
-     cargo run --quiet --release --bin omr -- tests/cases/<N>/<tpl> "$f" --page "$page" --json 2>&1 || true
+     cargo run --quiet --release --bin omr -- scan tests/cases/<N>/<tpl> "$f" --page "$page" --json 2>&1 || true
    done
    rm -f tests/cases/<N>/data/*/*.annotated.png
    ```
@@ -63,7 +63,7 @@ Follow this workflow when adapting a new answer-sheet test suite under `tests/ca
 
 1. Regenerate snapshots and previews:
    ```bash
-   cargo run --release --bin snapshot
+   cargo run --release --bin omr -- snapshot
    git status -s
    ```
 2. Verify **zero unintended diffs** under `tests/cases/1..<N-1>/expected/`. Any diff in an existing case must be explicitly inspected and justified.
@@ -80,8 +80,8 @@ cargo clippy --all-targets --all-features
 
 Also spot-check batch & auto-page selection on the new case:
 ```bash
-cargo build --release --bin omr-batch
-target/release/omr-batch tests/cases/<N>/<tpl> tests/cases/<N>/data -p auto
+cargo build --release --bin omr
+target/release/omr batch tests/cases/<N>/<tpl> tests/cases/<N>/data -p auto
 ```
 Verify:
 - All unit tests and `tests/recognition_snapshot.rs` pass (0 failures).

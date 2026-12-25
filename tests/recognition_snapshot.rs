@@ -8,7 +8,7 @@
 //! Regenerate the snapshots with:
 //!
 //! ```text
-//! cargo run --release --bin snapshot
+//! cargo run --release --bin omr -- snapshot
 //! ```
 
 mod common;
@@ -126,7 +126,7 @@ fn check(scan: &Path, template_path: &Path, suite: &Path) {
     assert_eq!(
         actual,
         expected,
-        "\n{} no longer matches {}\nrun `cargo run --release --bin snapshot` after checking the difference\n",
+        "\n{} no longer matches {}\nrun `cargo run --release --bin omr -- snapshot` after checking the difference\n",
         scan.display(),
         expected_path.display()
     );
@@ -288,7 +288,7 @@ fn every_scan_has_a_snapshot() {
             let path = expected_of(&scan, &suite);
             assert!(
                 path.is_file(),
-                "{} has no snapshot; run `cargo run --release --bin snapshot`",
+                "{} has no snapshot; run `cargo run --release --bin omr -- snapshot`",
                 scan.display()
             );
         }
@@ -310,7 +310,7 @@ fn every_scan_has_a_preview() {
             let preview = snapshot.with_extension("png");
             assert!(
                 preview.is_file(),
-                "{} has no preview; run `cargo run --release --bin snapshot`",
+                "{} has no preview; run `cargo run --release --bin omr -- snapshot`",
                 scan.display()
             );
         }
@@ -742,4 +742,79 @@ fn case_18_explicit_strict_min_mark_darkness_is_preserved() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn case_19_recovers_all_marks_and_rejects_swapped_pages() {
+    let suite = cases_root().join("19");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    for sample in ["1", "2", "3"] {
+        for page in 0..2 {
+            let scan = Gray::open(suite.join(format!("data/{sample}/{}.jpg", page + 1)))
+                .expect("scan loads");
+            let result = omr::register_scan(&template, page, &scan, None, Options::default())
+                .expect("correct page registers");
+            assert_eq!(
+                result.registration.corners.len(),
+                template.pages[page].marks.len(),
+                "sample {sample}, page {page}"
+            );
+            assert!(
+                omr::register_scan(&template, 1 - page, &scan, None, Options::default()).is_err(),
+                "sample {sample}, page {page} matched the opposite side"
+            );
+        }
+    }
+}
+
+#[test]
+fn case_19_blank_page_is_rejected() {
+    let suite = cases_root().join("19");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let blank = Gray::new(2288, 1582, vec![255; 2288 * 1582]).expect("blank raster");
+    for page in 0..2 {
+        assert!(omr::register_scan(&template, page, &blank, None, Options::default()).is_err());
+    }
+}
+
+#[test]
+fn case_19_uniform_dark_page_fails_registration() {
+    let suite = cases_root().join("19");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let dark = Gray::new(2288, 1582, vec![0; 2288 * 1582]).expect("black raster");
+    for page in 0..2 {
+        assert!(omr::register_scan(&template, page, &dark, None, Options::default()).is_err());
+    }
+}
+
+#[test]
+fn case_19_back_registers_without_top_right_mark() {
+    let suite = cases_root().join("19");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let back = Gray::open(suite.join("data/1/2.jpg")).expect("back loads");
+    let mut pixels = back.pixels().to_vec();
+    for row in pixels.chunks_exact_mut(back.width()).take(80) {
+        row[2140..2210].fill(255);
+    }
+    let scan = Gray::new(back.width(), back.height(), pixels).expect("damaged back");
+    let result = omr::register_scan(&template, 1, &scan, None, Options::default())
+        .expect("three remaining marks register the back");
+    assert_eq!(result.registration.mode, omr::AlignmentMode::CornerRegistered);
+    assert_eq!(result.registration.corners.len(), 3);
+}
+
+#[test]
+fn case_19_strict_darkness_blocks_mark_recovery() {
+    let suite = cases_root().join("19");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let scan = Gray::open(suite.join("data/1/1.jpg")).expect("front loads");
+    let mut options = Options::default();
+    options.registration.min_mark_darkness = 220.0;
+    let result = omr::register_scan(&template, 0, &scan, None, options)
+        .expect("strict threshold still allows content alignment");
+    assert_eq!(result.registration.mode, omr::AlignmentMode::ContentAligned);
+    let (_, registration) =
+        omr::rectify_scan(&template, 0, &scan, options, omr::RectifyOptions::default())
+            .expect("rectification still works with content alignment");
+    assert_eq!(registration.mode, omr::AlignmentMode::ContentAligned);
 }

@@ -31,6 +31,7 @@
 
 pub mod annotate;
 pub mod barcode;
+pub mod corner_check;
 pub mod draw;
 pub mod error;
 pub mod fill;
@@ -46,6 +47,10 @@ pub mod template_json;
 
 pub use annotate::Style;
 pub use barcode::BarcodeResult;
+pub use corner_check::{
+    check_corner_candidates, check_corners, extract_corner_candidates, CornerCandidates,
+    CornerCheckOptions, CornerCheckResult, CornerCheckStatus, CornerPoint, CornerSlot,
+};
 pub use error::{Error, Result};
 pub use geometry::{Point, Rect};
 pub use gray::Gray;

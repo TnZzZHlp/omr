@@ -24,22 +24,7 @@ rqrr = { version = "0.10.1", default-features = false }
 
 [[bin]]
 name = "omr"
-path = "src/bin/omr.rs"
-required-features = ["cli"]
-
-[[bin]]
-name = "omr-batch"
-path = "src/bin/omr-batch.rs"
-required-features = ["cli"]
-
-[[bin]]
-name = "omr-crop"
-path = "src/bin/omr-crop.rs"
-required-features = ["cli"]
-
-[[bin]]
-name = "snapshot"
-path = "src/bin/snapshot.rs"
+path = "src/bin/omr/main.rs"
 required-features = ["cli"]
 
 [[example]]

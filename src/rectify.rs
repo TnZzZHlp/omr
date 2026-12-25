@@ -504,7 +504,7 @@ pub fn rectify_auto_image(
 }
 
 /// Finds isolated solid dark marks (surrounded by paper white) across `scan`.
-fn detect_solid_marks(scan: &Gray) -> Vec<Point> {
+pub(crate) fn detect_solid_marks(scan: &Gray) -> Vec<Point> {
     let (w, h) = (scan.width(), scan.height());
     let (w2, h2) = (w / 2, h / 2);
     if w2 < 32 || h2 < 32 {
@@ -639,8 +639,20 @@ fn refine_mark_centroid(scan: &Gray, approx: Point, ink_level: u8) -> Point {
 
 /// Finds the largest-area 4-point near-rectangle among `candidates`.
 fn find_largest_rectangle(candidates: &[Point], w: f64, h: f64) -> Option<[Point; 4]> {
-    let min_diag = 0.35 * w.hypot(h);
     let min_side = 0.25 * w.min(h);
+    let best = match_rectangle(candidates, 0.35 * w.hypot(h), min_side, |_| true);
+    let min_area = best.as_ref().map_or(0.0, |b| b.0) * 1.35;
+    match_triple(candidates, w, h, min_side, min_area, |_| true)
+        .or(best)
+        .map(|(_, q)| q)
+}
+
+pub(crate) fn match_rectangle(
+    candidates: &[Point],
+    min_diag: f64,
+    min_side: f64,
+    accept: impl Fn([Point; 4]) -> bool,
+) -> Option<(f64, [Point; 4])> {
     let mut best: Option<(f64, [Point; 4])> = None;
 
     for i in 0..candidates.len() {
@@ -690,18 +702,28 @@ fn find_largest_rectangle(candidates: &[Point], w: f64, h: f64) -> Option<[Point
                 }
                 // Cross product of (c - a) and (d - a) equals rectangle area.
                 let area = ((c.x - a.x) * (d.y - a.y) - (c.y - a.y) * (d.x - a.x)).abs();
-                if best.as_ref().map_or(true, |b_best| area > b_best.0) {
+                if best.as_ref().map_or(true, |b_best| area > b_best.0) && accept([a, c, b, d]) {
                     best = Some((area, [a, c, b, d]));
                 }
             }
         }
     }
 
+    best
+}
+
+pub(crate) fn match_triple(
+    candidates: &[Point],
+    w: f64,
+    h: f64,
+    min_side: f64,
+    min_area: f64,
+    accept: impl Fn([Point; 4]) -> bool,
+) -> Option<(f64, [Point; 4])> {
     // Folded/torn corner fallback: if a 3-corner right-angle triple (a, b, c)
     // implies a 4th corner `d = a + c - b` inside the scan with a much larger
     // rectangle (> 1.35x the best 4-corner match, e.g. full sheet vs half-sheet),
     // reconstruct the missing corner.
-    let best_4_area = best.as_ref().map_or(0.0, |b| b.0);
     let mut best_3: Option<(f64, [Point; 4])> = None;
     for b_idx in 0..candidates.len() {
         let b = candidates[b_idx];
@@ -736,7 +758,8 @@ fn find_largest_rectangle(candidates: &[Point], w: f64, h: f64) -> Option<[Point
                     continue;
                 }
                 let area = (abx * cby - aby * cbx).abs();
-                if area > best_4_area * 1.35
+                if area > min_area
+                    && accept([a, b, c, d])
                     && best_3.as_ref().map_or(true, |b3| area > b3.0)
                 {
                     best_3 = Some((area, [a, b, c, d]));
@@ -745,7 +768,7 @@ fn find_largest_rectangle(candidates: &[Point], w: f64, h: f64) -> Option<[Point
         }
     }
 
-    best_3.or(best).map(|(_, q)| q)
+    best_3
 }
 
 /// Orders the 4 corners `[TL, TR, BL, BR]` according to `orientation`, using

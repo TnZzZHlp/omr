@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 
 /// A point in template or scan coordinates.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Point {
     pub x: f64,
     pub y: f64,
