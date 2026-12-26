@@ -1,12 +1,15 @@
-use crate::rectify::{detect_solid_marks, estimate_paper_level, match_rectangle, match_triple};
+use crate::rectify::{
+    detect_solid_marks, detect_solid_marks_precise, estimate_paper_level, match_rectangle,
+    match_triple,
+};
 use crate::{Gray, Point};
 use serde::{Deserialize, Serialize};
 
 const MIN_MARK_FILL_RATIO: f64 = 0.85;
 const MAX_INNER_HOLE_PIXELS: usize = 28;
-const MAX_INNER_WHITE_RATIO: f64 = 0.06;
+const MAX_INNER_WHITE_RATIO: f64 = 0.12;
 const MAX_LOCAL_FADED_RATIO: f64 = 0.18;
-const LOCAL_FADED_DELTA: u8 = 65;
+const LOCAL_FADED_DELTA: u8 = 95;
 const MIN_RELATIVE_AREA_RATIO: f64 = 0.80;
 const MIN_RELATIVE_DIM_RATIO: f64 = 0.78;
 const MIN_ABS_MARK_DIM: usize = 10;
@@ -340,7 +343,8 @@ fn measure_mark_quality(
         .clamp((paper_f - 80.0).max(1.0), (paper_f - 40.0).max(1.0)) as u8;
 
     // Measure longest dark horizontal run per row and longest dark vertical run per column
-    // near the mark center so adjacent text/lines are stripped out cleanly.
+    // near the mark center so adjacent text/lines are stripped out cleanly while small
+    // internal scanner pinholes (<= 5px) are bridged.
     let mut row_runs = [0usize; WINDOW];
     let mut col_runs = [0usize; WINDOW];
     let pixels = &scan.pixels()[y0 * w..(y1 + 1) * w];
@@ -474,7 +478,329 @@ fn measure_mark_quality(
     }
 }
 
+/// Evaluates full mark integrity directly on a fixed `(box_w x box_h)` box at `(bx0, by0)`.
+/// Used in Stage 2 precise rescue where the reference mark dimensions are known from intact
+/// sibling corners, avoiding both 1D pinhole chopping and 2D bleed into adjacent handwriting.
+fn measure_fixed_box_quality(
+    scratch: &mut CornerScratch,
+    scan: &Gray,
+    bx0: usize,
+    by0: usize,
+    box_w: usize,
+    box_h: usize,
+    paper_level: u8,
+) -> MarkQuality {
+    let w = scan.width();
+    let h = scan.height();
+    if box_w < MIN_ABS_MARK_DIM
+        || box_h < MIN_ABS_MARK_DIM
+        || box_w > WINDOW
+        || box_h > WINDOW
+        || bx0 + box_w > w
+        || by0 + box_h > h
+    {
+        return empty_quality();
+    }
+
+    let mut hist = [0usize; 256];
+    for y in by0..by0 + box_h {
+        for &px in &scan.pixels()[y * w + bx0..y * w + bx0 + box_w] {
+            hist[usize::from(px)] += 1;
+        }
+    }
+    let darkest_core = f64::from(quantile(&hist, (box_w * box_h) / 8));
+    let paper_f = f64::from(paper_level);
+    let solid_level = (paper_f * 0.72 + darkest_core * 0.28)
+        .clamp((paper_f - 80.0).max(1.0), (paper_f - 40.0).max(1.0)) as u8;
+
+    let mut dark_area = 0usize;
+    let mut luma_sum = 0u64;
+    let mut has_split_crack = false;
+    let mut counts = [0usize; WINDOW];
+    for ly in 0..box_h {
+        let mut row_dark = 0usize;
+        for (&px, count) in scan.pixels()[(by0 + ly) * w + bx0..(by0 + ly) * w + bx0 + box_w]
+            .iter()
+            .zip(&mut counts[..box_w])
+        {
+            if px < solid_level {
+                row_dark += 1;
+                *count += 1;
+                luma_sum += u64::from(px);
+            }
+        }
+        dark_area += row_dark;
+        if ly > 1 && ly + 2 < box_h && row_dark * 2 < box_w {
+            has_split_crack = true;
+        }
+    }
+    if box_w > 4 && counts[2..box_w - 2].iter().any(|&n| n * 2 < box_h) {
+        has_split_crack = true;
+    }
+
+    let fill_ratio = (dark_area as f64) / ((box_w * box_h).max(1) as f64);
+    let (max_inner_hole, inner_white_ratio, local_faded_ratio, inner_p75_luma) =
+        inner_white_stats(scratch, scan, bx0, by0, box_w, box_h, solid_level);
+    let mean_dark_luma = if dark_area > 0 {
+        (luma_sum as f64) / (dark_area as f64)
+    } else {
+        255.0
+    };
+    let touches_image_edge = bx0 == 0 || bx0 + box_w == w || by0 == 0 || by0 + box_h == h;
+
+    // Verify the fixed box is an isolated mark rather than a slice of a giant
+    // black folded corner or scanner border by checking a 4px ring outside it.
+    let pad = 5usize;
+    let ox0 = bx0.saturating_sub(pad);
+    let oy0 = by0.saturating_sub(pad);
+    let ox1 = (bx0 + box_w + pad).min(w);
+    let oy1 = (by0 + box_h + pad).min(h);
+    let mut ring_total = 0usize;
+    let mut ring_dark = 0usize;
+    for y in oy0..oy1 {
+        let in_y = y >= by0.saturating_sub(1) && y < (by0 + box_h + 1).min(h);
+        let row = &scan.pixels()[y * w..y * w + ox1];
+        for (x, &px) in row.iter().enumerate().skip(ox0) {
+            if in_y && x >= bx0.saturating_sub(1) && x < (bx0 + box_w + 1).min(w) {
+                continue;
+            }
+            ring_total += 1;
+            if px < solid_level {
+                ring_dark += 1;
+            }
+        }
+    }
+    let touches_window_edge = ring_total > 0 && ring_dark * 100 > ring_total * 55;
+
+    MarkQuality {
+        fill_ratio,
+        dark_area,
+        bbox_w: box_w,
+        bbox_h: box_h,
+        max_inner_hole,
+        inner_white_ratio,
+        local_faded_ratio,
+        inner_p75_luma,
+        mean_dark_luma,
+        touches_image_edge,
+        touches_window_edge,
+        has_split_crack,
+    }
+}
+
+/// Local 2D integral-image template search around a predicted or suspect corner.
+/// Finds the `(ref_w x ref_h)` box with highest dark pixel count within `+-search px`
+/// of `pred`, returning `(top_left_x, top_left_y, center)` if fill >= 0.65.
+fn locate_mark_near_prediction(
+    scan: &Gray,
+    pred: Point,
+    ref_w: usize,
+    ref_h: usize,
+    paper_level: u8,
+    search: usize,
+) -> Option<(usize, usize, Point)> {
+    let w = scan.width();
+    let h = scan.height();
+    if ref_w < MIN_ABS_MARK_DIM
+        || ref_h < MIN_ABS_MARK_DIM
+        || w < ref_w
+        || h < ref_h
+        || !pred.x.is_finite()
+        || !pred.y.is_finite()
+    {
+        return None;
+    }
+    let cx = pred.x.round().clamp(0.0, (w - 1) as f64) as usize;
+    let cy = pred.y.round().clamp(0.0, (h - 1) as f64) as usize;
+    let half_w = ref_w / 2;
+    let half_h = ref_h / 2;
+    let x0 = cx.saturating_sub(search + half_w);
+    let y0 = cy.saturating_sub(search + half_h);
+    let x1 = cx.saturating_add(search + ref_w - half_w).min(w);
+    let y1 = cy.saturating_add(search + ref_h - half_h).min(h);
+    let sw = x1.saturating_sub(x0);
+    let sh = y1.saturating_sub(y0);
+    if sw < ref_w || sh < ref_h {
+        return None;
+    }
+
+    let ink_level = paper_level.saturating_sub(42).max(1);
+    let stride = sw + 1;
+    let mut ii = vec![0u32; stride * (sh + 1)];
+    for sy in 0..sh {
+        let src = &scan.pixels()[(y0 + sy) * w + x0..(y0 + sy) * w + x1];
+        let (before, after) = ii.split_at_mut((sy + 1) * stride);
+        let prev = &before[sy * stride + 1..];
+        let cur = &mut after[1..stride];
+        let mut row_sum = 0u32;
+        for ((out, &above), &px) in cur.iter_mut().zip(prev).zip(src) {
+            row_sum += u32::from(px < ink_level);
+            *out = above + row_sum;
+        }
+    }
+
+    let mut best_sum = 0u32;
+    let mut best_bx = 0usize;
+    let mut best_by = 0usize;
+    for by in 0..=(sh - ref_h) {
+        let top = &ii[by * stride..];
+        let bot = &ii[(by + ref_h) * stride..];
+        for bx in 0..=(sw - ref_w) {
+            let s = (bot[bx + ref_w] + top[bx]) - (top[bx + ref_w] + bot[bx]);
+            if s > best_sum {
+                best_sum = s;
+                best_bx = bx;
+                best_by = by;
+            }
+        }
+    }
+
+    let area = (ref_w * ref_h) as u32;
+    if best_sum * 100 < area * 65 {
+        return None;
+    }
+    let abs_x0 = x0 + best_bx;
+    let abs_y0 = y0 + best_by;
+    Some((
+        abs_x0,
+        abs_y0,
+        Point::new(
+            abs_x0 as f64 + (ref_w as f64) * 0.5,
+            abs_y0 as f64 + (ref_h as f64) * 0.5,
+        ),
+    ))
+}
+
+fn upsert_rescued_candidate(candidates: &mut CornerCandidates, best_pt: Point, q: MarkQuality) {
+    if let Some(existing_idx) = candidates
+        .points
+        .iter()
+        .position(|p| p.distance(best_pt) < 20.0)
+    {
+        if !passes_intrinsic_checks(candidates.qualities[existing_idx], candidates.paper_level)
+            || q.dark_area > candidates.qualities[existing_idx].dark_area
+        {
+            candidates.points[existing_idx] = best_pt;
+            candidates.qualities[existing_idx] = q;
+        }
+    } else {
+        candidates.points.push(best_pt);
+        candidates.qualities.push(q);
+    }
+}
+
+fn try_rescue_single_corner(
+    candidates: &mut CornerCandidates,
+    res: &CornerCheckResult,
+    scan: &Gray,
+    scratch: &mut CornerScratch,
+) {
+    let Some(expected) = res.expected_missing.first() else {
+        return;
+    };
+    let ref_q = res
+        .detected
+        .iter()
+        .filter_map(|mark| quality_for_point(candidates, mark.point))
+        .max_by_key(|q| q.dark_area);
+    let Some(ref_q) = ref_q else {
+        return;
+    };
+    let (ref_w, ref_h) = (ref_q.bbox_w, ref_q.bbox_h);
+    let Some((bx0, by0, best_pt)) = locate_mark_near_prediction(
+        scan,
+        expected.point,
+        ref_w,
+        ref_h,
+        candidates.paper_level,
+        32,
+    ) else {
+        return;
+    };
+    let q = measure_fixed_box_quality(
+        scratch,
+        scan,
+        bx0,
+        by0,
+        ref_w,
+        ref_h,
+        candidates.paper_level,
+    );
+    if !passes_intrinsic_checks(q, candidates.paper_level) {
+        return;
+    }
+    upsert_rescued_candidate(candidates, best_pt, q);
+}
+
+/// When a 4-corner rectangle was matched geometrically but 1+ corners failed Stage 1's
+/// integrity checks (including 1D pinhole-chopped marks that passed intrinsic checks
+/// individually but failed relative area/width/height), re-evaluate those suspect
+/// corners using the largest intact sibling corner's exact `(ref_w x ref_h)` box.
+fn try_rescue_quad_corners(
+    candidates: &mut CornerCandidates,
+    scan: &Gray,
+    scratch: &mut CornerScratch,
+) -> bool {
+    let (w, h) = (candidates.width, candidates.height);
+    let min_span = CornerCheckOptions::default().min_span_ratio;
+    let accepts = |quad| {
+        let (_, x, y) = layout(quad, false);
+        x >= w * min_span && y >= h * min_span
+    };
+    let Some((_, quad)) = match_rectangle(&candidates.points, 0.0, 0.0, accepts) else {
+        return false;
+    };
+    let ref_q = quad
+        .iter()
+        .filter_map(|&pt| quality_for_point(candidates, pt))
+        .filter(|&q| passes_intrinsic_checks(q, candidates.paper_level))
+        .max_by_key(|q| q.dark_area);
+    let Some(ref_q) = ref_q else {
+        return false;
+    };
+    let (ref_w, ref_h) = (ref_q.bbox_w, ref_q.bbox_h);
+    let (ref_area, ref_wf, ref_hf) = (ref_q.dark_area as f64, ref_w as f64, ref_h as f64);
+
+    let mut rescued_any = false;
+    for &pt in &quad {
+        let already_full_size = quality_for_point(candidates, pt).is_some_and(|q| {
+            passes_intrinsic_checks(q, candidates.paper_level)
+                && (q.dark_area as f64) >= ref_area * MIN_RELATIVE_AREA_RATIO
+                && (q.bbox_w as f64) >= ref_wf * MIN_RELATIVE_DIM_RATIO
+                && (q.bbox_h as f64) >= ref_hf * MIN_RELATIVE_DIM_RATIO
+        });
+        if already_full_size {
+            continue;
+        }
+        if let Some((bx0, by0, best_pt)) =
+            locate_mark_near_prediction(scan, pt, ref_w, ref_h, candidates.paper_level, 16)
+        {
+            let q = measure_fixed_box_quality(
+                scratch,
+                scan,
+                bx0,
+                by0,
+                ref_w,
+                ref_h,
+                candidates.paper_level,
+            );
+            if passes_intrinsic_checks(q, candidates.paper_level) {
+                upsert_rescued_candidate(candidates, best_pt, q);
+                rescued_any = true;
+            }
+        }
+    }
+    rescued_any
+}
+
 /// Extracts registration mark candidates without retaining image pixels.
+///
+/// Uses a two-stage Fast -> Precise pipeline:
+/// 1. Fast pass (`detect_solid_marks` + 1D run-length quality check): if all 4 corners
+///    form an intact rectangle, returns immediately with zero extra cost.
+/// 2. Precise rescue pass (only when the fast pass reports missing corners):
+///    re-evaluates pinhole-chopped corners with sibling-guided 2D fixed-box matching,
+///    and on `MultiCornerMissing` runs relaxed corner-band candidate search.
 pub fn extract_corner_candidates(scan: &Gray) -> CornerCandidates {
     let paper_level = estimate_paper_level(scan);
     let points = detect_solid_marks(scan, paper_level);
@@ -483,13 +809,53 @@ pub fn extract_corner_candidates(scan: &Gray) -> CornerCandidates {
         .iter()
         .map(|&p| measure_mark_quality(&mut scratch, scan, p, paper_level))
         .collect();
-    CornerCandidates {
+    let mut candidates = CornerCandidates {
         points,
         qualities,
         paper_level,
         width: scan.width() as f64,
         height: scan.height() as f64,
+    };
+
+    let fast = check_corner_candidates(&candidates, CornerCheckOptions::default());
+    if fast.status == CornerCheckStatus::Ok {
+        return candidates;
     }
+
+    let mut current = fast;
+    if current.status == CornerCheckStatus::MultiCornerMissing {
+        if try_rescue_quad_corners(&mut candidates, scan, &mut scratch) {
+            current = check_corner_candidates(&candidates, CornerCheckOptions::default());
+            if current.status == CornerCheckStatus::Ok {
+                return candidates;
+            }
+        }
+        if current.status == CornerCheckStatus::MultiCornerMissing {
+            let precise_points = detect_solid_marks_precise(scan, paper_level);
+            let mut added = false;
+            for pt in precise_points {
+                if candidates.points.iter().all(|p| p.distance(pt) >= 12.0) {
+                    let q = measure_mark_quality(&mut scratch, scan, pt, paper_level);
+                    candidates.points.push(pt);
+                    candidates.qualities.push(q);
+                    added = true;
+                }
+            }
+            if added {
+                let _ = try_rescue_quad_corners(&mut candidates, scan, &mut scratch);
+                current = check_corner_candidates(&candidates, CornerCheckOptions::default());
+                if current.status == CornerCheckStatus::Ok {
+                    return candidates;
+                }
+            }
+        }
+    }
+
+    if current.status == CornerCheckStatus::SingleCornerMissing {
+        try_rescue_single_corner(&mut candidates, &current, scan, &mut scratch);
+    }
+
+    candidates
 }
 
 impl CornerCheckOptions {
@@ -532,11 +898,13 @@ fn quality_for_point(scan: &CornerCandidates, point: Point) -> Option<MarkQualit
 }
 
 fn passes_intrinsic_checks(q: MarkQuality, paper_level: u8) -> bool {
+    let inner_area = q.bbox_w.saturating_sub(2) * q.bbox_h.saturating_sub(2);
+    let max_allowed_hole = MAX_INNER_HOLE_PIXELS.max((inner_area * 6) / 100);
     q.bbox_w >= MIN_ABS_MARK_DIM
         && q.bbox_h >= MIN_ABS_MARK_DIM
         && q.dark_area >= MIN_ABS_MARK_AREA
         && q.fill_ratio >= MIN_MARK_FILL_RATIO
-        && q.max_inner_hole <= MAX_INNER_HOLE_PIXELS
+        && q.max_inner_hole <= max_allowed_hole
         && q.inner_white_ratio <= MAX_INNER_WHITE_RATIO
         && q.local_faded_ratio <= MAX_LOCAL_FADED_RATIO
         && !q.has_split_crack
@@ -852,5 +1220,20 @@ mod tests {
         });
         let r = check_corners(&dust_and_light, CornerCheckOptions::default());
         assert_eq!(r.status, CornerCheckStatus::Ok);
+
+        // 9. Small 3x4 white scanner pinhole inside intact 28x18 marks (both single and dual
+        // corners) must be rescued by Stage 2 fixed-box verification and stay Ok.
+        let pinhole_dual = make_sheet(&|px, w| {
+            for (x0, y0) in [(60usize, 60usize), (910, 1320)] {
+                for y in y0 + 7..y0 + 10 {
+                    for x in x0 + 12..x0 + 16 {
+                        px[y * w + x] = 255;
+                    }
+                }
+            }
+        });
+        let r = check_corners(&pinhole_dual, CornerCheckOptions::default());
+        assert_eq!(r.status, CornerCheckStatus::Ok);
+        assert_eq!(r.detected.len(), 4);
     }
 }

@@ -530,13 +530,33 @@ pub(crate) fn estimate_paper_level(scan: &Gray) -> u8 {
 
 /// Finds isolated solid dark marks (surrounded by paper white) across `scan`.
 pub(crate) fn detect_solid_marks(scan: &Gray, paper: u8) -> Vec<Point> {
+    detect_solid_marks_tuned(scan, paper, 55, 80, 32, 64, 4, 4)
+}
+
+/// Relaxed corner-mark candidate detector used only in Stage 2 precise rescue
+/// when the fast pass fails to find an intact 4-corner rectangle.
+pub(crate) fn detect_solid_marks_precise(scan: &Gray, paper: u8) -> Vec<Point> {
+    detect_solid_marks_tuned(scan, paper, 38, 70, 48, 128, 12, 8)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_solid_marks_tuned(
+    scan: &Gray,
+    paper: u8,
+    ink_delta: u8,
+    inner_pct: u16,
+    ring_max_pct: usize,
+    max_candidates: usize,
+    quad_closest: usize,
+    quad_strongest: usize,
+) -> Vec<Point> {
     let (w, h) = (scan.width(), scan.height());
     let (w2, h2) = (w / 2, h / 2);
     if w2 < 32 || h2 < 32 {
         return Vec::new();
     }
     let pixels = scan.pixels();
-    let ink_level = paper.saturating_sub(55).max(1);
+    let ink_level = paper.saturating_sub(ink_delta).max(1);
 
     let stride2 = w2 + 1;
     let mut int2 = vec![0u16; stride2 * (h2 + 1)];
@@ -573,7 +593,7 @@ pub(crate) fn detect_solid_marks(scan: &Gray, paper: u8) -> Vec<Point> {
     let probe = 7usize;
     let pad = 14usize;
     let inner_max = (probe * probe * 4) as u16;
-    let inner_min = (inner_max * 80) / 100;
+    let inner_min = (inner_max * inner_pct) / 100;
 
     #[derive(Clone, Copy)]
     struct Cluster {
@@ -610,7 +630,7 @@ pub(crate) fn detect_solid_marks(scan: &Gray, paper: u8) -> Vec<Point> {
                 let ring_max = ((ox1 - ox0) * oh - probe * probe) * 4;
                 let outer = rect_sum(ox0, oy0, ox1, oy1);
                 let ring_dark = outer.saturating_sub(inner) as usize;
-                if ring_dark * 100 > ring_max * 32 {
+                if ring_dark * 100 > ring_max * ring_max_pct {
                     continue;
                 }
                 let cx = (x as f64 + probe as f64 * 0.5) * 2.0;
@@ -641,7 +661,7 @@ pub(crate) fn detect_solid_marks(scan: &Gray, paper: u8) -> Vec<Point> {
         }
     }
     clusters.retain(|c| c.count >= 2);
-    let mut selected = Vec::with_capacity(64);
+    let mut selected = Vec::with_capacity(max_candidates);
     let mut used = vec![false; clusters.len()];
     let wf = w as f64;
     let hf = h as f64;
@@ -660,20 +680,20 @@ pub(crate) fn detect_solid_marks(scan: &Gray, paper: u8) -> Vec<Point> {
             })
             .map(|(i, _)| i)
             .collect();
-        // Keep up to 4 closest to the outer corner.
+        // Keep closest to the outer corner.
         q_indices.sort_by(|&a, &b| {
             let distance = |p: Point| (p.x - corner_x).powi(2) + (p.y - corner_y).powi(2);
             distance(clusters[a].center).total_cmp(&distance(clusters[b].center))
         });
-        for &i in q_indices.iter().take(4) {
+        for &i in q_indices.iter().take(quad_closest) {
             if !used[i] {
                 used[i] = true;
                 selected.push(clusters[i]);
             }
         }
-        // Keep up to 4 strongest by weight in the quadrant.
+        // Keep strongest by weight in the quadrant.
         q_indices.sort_by(|&a, &b| clusters[b].weight.total_cmp(&clusters[a].weight));
-        for &i in q_indices.iter().take(4) {
+        for &i in q_indices.iter().take(quad_strongest) {
             if !used[i] {
                 used[i] = true;
                 selected.push(clusters[i]);
@@ -683,7 +703,7 @@ pub(crate) fn detect_solid_marks(scan: &Gray, paper: u8) -> Vec<Point> {
     let mut rest: Vec<usize> = (0..clusters.len()).filter(|&i| !used[i]).collect();
     rest.sort_by(|&a, &b| clusters[b].weight.total_cmp(&clusters[a].weight));
     for i in rest {
-        if selected.len() >= 64 {
+        if selected.len() >= max_candidates {
             break;
         }
         selected.push(clusters[i]);
