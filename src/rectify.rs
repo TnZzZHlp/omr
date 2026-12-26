@@ -604,11 +604,61 @@ pub(crate) fn detect_solid_marks(scan: &Gray) -> Vec<Point> {
     }
 
     clusters.retain(|c| c.3 >= 2);
-    clusters.sort_by(|a, b| b.2.total_cmp(&a.2));
-    clusters.truncate(50);
+    // Preserve outer corner candidates from all four quadrants so dense interior
+    // bubble fills or handwriting scribbles cannot evict true corner marks.
+    let mut selected: Vec<(f64, f64, f64, usize)> = Vec::with_capacity(64);
+    let mut used = vec![false; clusters.len()];
+    let wf = w as f64;
+    let hf = h as f64;
+    let corners = [(0.0, 0.0), (wf, 0.0), (0.0, hf), (wf, hf)];
+    for (q_idx, &(corner_x, corner_y)) in corners.iter().enumerate() {
+        let mut q_indices: Vec<usize> = clusters
+            .iter()
+            .enumerate()
+            .filter(|&(_, c)| {
+                let mx = c.0 / c.2;
+                let my = c.1 / c.2;
+                let right = mx >= wf * 0.5;
+                let bottom = my >= hf * 0.5;
+                let idx = usize::from(right) + usize::from(bottom) * 2;
+                idx == q_idx
+            })
+            .map(|(i, _)| i)
+            .collect();
+        // Keep up to 4 closest to the outer corner.
+        q_indices.sort_by(|&a, &b| {
+            let da = (clusters[a].0 / clusters[a].2 - corner_x)
+                .hypot(clusters[a].1 / clusters[a].2 - corner_y);
+            let db = (clusters[b].0 / clusters[b].2 - corner_x)
+                .hypot(clusters[b].1 / clusters[b].2 - corner_y);
+            da.total_cmp(&db)
+        });
+        for &i in q_indices.iter().take(4) {
+            if !used[i] {
+                used[i] = true;
+                selected.push(clusters[i]);
+            }
+        }
+        // Keep up to 4 strongest by weight in the quadrant.
+        q_indices.sort_by(|&a, &b| clusters[b].2.total_cmp(&clusters[a].2));
+        for &i in q_indices.iter().take(4) {
+            if !used[i] {
+                used[i] = true;
+                selected.push(clusters[i]);
+            }
+        }
+    }
+    let mut rest: Vec<usize> = (0..clusters.len()).filter(|&i| !used[i]).collect();
+    rest.sort_by(|&a, &b| clusters[b].2.total_cmp(&clusters[a].2));
+    for i in rest {
+        if selected.len() >= 64 {
+            break;
+        }
+        selected.push(clusters[i]);
+    }
 
     // Refine each candidate centre at 1x resolution.
-    clusters
+    selected
         .into_iter()
         .map(|(sx, sy, sw, _)| refine_mark_centroid(scan, Point::new(sx / sw, sy / sw), ink_level))
         .collect()
