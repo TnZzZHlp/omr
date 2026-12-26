@@ -557,24 +557,30 @@ pub(crate) fn detect_solid_marks(scan: &Gray) -> Vec<Point> {
 
     // 7x7 at 2x scale (= 14x14 px at 1x) catches solid marks from ~14 px up to
     // ~50 px, while the 14-unit (28 px) outer ring rejects scanner black borders
-    // and large shaded blocks.
+    // and large shaded blocks. Clamp the outer ring to the image bounds so valid
+    // marks near the paper edge are not skipped.
     let probe = 7usize;
     let pad = 14usize;
-    if w2 <= probe + pad * 2 || h2 <= probe + pad * 2 {
+    if w2 <= probe || h2 <= probe {
         return Vec::new();
     }
     let inner_max = (probe * probe * 4) as u32;
     let inner_min = (inner_max * 80) / 100;
-    let ring_max = ((probe + pad * 2) * (probe + pad * 2) - probe * probe) * 4;
 
     let mut clusters: Vec<(f64, f64, f64, usize)> = Vec::new();
-    for y in pad..=(h2 - probe - pad) {
-        for x in pad..=(w2 - probe - pad) {
+    for y in 0..=(h2 - probe) {
+        let oy0 = y.saturating_sub(pad);
+        let oy1 = (y + probe + pad).min(h2);
+        let oh = oy1 - oy0;
+        for x in 0..=(w2 - probe) {
             let inner = rect_sum(x, y, x + probe, y + probe);
             if inner < inner_min {
                 continue;
             }
-            let outer = rect_sum(x - pad, y - pad, x + probe + pad, y + probe + pad);
+            let ox0 = x.saturating_sub(pad);
+            let ox1 = (x + probe + pad).min(w2);
+            let ring_max = ((ox1 - ox0) * oh - probe * probe) * 4;
+            let outer = rect_sum(ox0, oy0, ox1, oy1);
             let ring_dark = outer.saturating_sub(inner) as usize;
             if ring_dark * 100 > ring_max * 32 {
                 continue;

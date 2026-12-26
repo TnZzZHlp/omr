@@ -227,4 +227,23 @@ mod tests {
             1.0
         );
     }
+
+    #[test]
+    fn detects_corner_marks_close_to_image_edges() {
+        let (w, h) = (1000usize, 1400usize);
+        let mut pixels = vec![255u8; w * h];
+        // Place the top-right mark only 10 px from the top edge (inside the old 28 px blind zone).
+        for (x0, y0) in [(40usize, 26usize), (930, 10), (40, 1340), (930, 1340)] {
+            for y in y0..y0 + 18 {
+                for x in x0..x0 + 28 {
+                    pixels[y * w + x] = 0;
+                }
+            }
+        }
+        let scan = Gray::new(w, h, pixels).unwrap();
+        let result = check_corners(&scan, CornerCheckOptions::default());
+        assert_eq!(result.status, CornerCheckStatus::Ok);
+        assert_eq!(result.detected.len(), 4);
+        assert!(result.missing_corners.is_empty());
+    }
 }
