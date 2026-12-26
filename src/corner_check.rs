@@ -1,7 +1,6 @@
-use crate::rectify::{detect_solid_marks, match_rectangle, match_triple};
+use crate::rectify::{detect_solid_marks, estimate_paper_level, match_rectangle, match_triple};
 use crate::{Gray, Point};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 
 const MIN_MARK_FILL_RATIO: f64 = 0.85;
 const MAX_INNER_HOLE_PIXELS: usize = 28;
@@ -133,25 +132,21 @@ pub struct CornerCandidates {
     height: f64,
 }
 
-fn estimate_paper_level(scan: &Gray) -> u8 {
-    let pixels = scan.pixels();
-    let mut hist = [0usize; 256];
-    let mut sample_count = 0usize;
-    let mut idx = 0usize;
-    while idx < pixels.len() {
-        hist[usize::from(pixels[idx])] += 1;
-        idx += 13;
-        sample_count += 1;
-    }
-    let target_rank = sample_count * 9 / 10;
-    let mut acc = 0usize;
-    for (val, &count) in hist.iter().enumerate() {
-        acc += count;
-        if acc > target_rank {
-            return (val as u8).max(1);
+fn quantile(hist: &[usize; 256], mut rank: usize) -> u8 {
+    for (i, &count) in hist.iter().enumerate() {
+        if rank < count {
+            return i as u8;
         }
+        rank -= count;
     }
-    200
+    255
+}
+
+const WINDOW: usize = 129;
+#[derive(Default)]
+struct CornerScratch {
+    white: Vec<bool>,
+    stack: Vec<usize>,
 }
 
 fn longest_run_covering(
@@ -163,13 +158,23 @@ fn longest_run_covering(
     let mut best_len = 0usize;
     let mut best_l = 0usize;
     let mut best_r = 0usize;
-    let mut i = 0usize;
-    while i < len {
+    let mut i = center.saturating_sub(4);
+    let end_limit = (center + 5).min(len);
+    while i < end_limit {
         if !is_dark(i) {
             i += 1;
             continue;
         }
-        let start = i;
+        let mut start = i;
+        while start > 0 {
+            if is_dark(start - 1) {
+                start -= 1;
+            } else if start >= 2 && is_dark(start - 2) {
+                start -= 2;
+            } else {
+                break;
+            }
+        }
         while i < len {
             if is_dark(i) {
                 i += 1;
@@ -192,6 +197,7 @@ fn longest_run_covering(
 }
 
 fn inner_white_stats(
+    scratch: &mut CornerScratch,
     scan: &Gray,
     x0: usize,
     y0: usize,
@@ -206,56 +212,64 @@ fn inner_white_stats(
     let iw = w - 2;
     let ih = h - 2;
     let inner_total = iw * ih;
-    let mut visited = vec![false; inner_total];
-    let mut queue = VecDeque::new();
-    let mut max_comp = 0usize;
-    let mut total_white = 0usize;
-    let mut dark_lumas = Vec::with_capacity(inner_total);
-
-    for sy in 0..ih {
-        for sx in 0..iw {
-            let px = scan.get(x0 + 1 + sx, y0 + 1 + sy);
+    let mut hist = [0usize; 256];
+    let white = &mut scratch.white;
+    white.resize(w * h, false);
+    white.fill(false);
+    let mut total_white = 0;
+    for sy in 1..h - 1 {
+        let offset = (y0 + sy) * scan.width() + x0;
+        let row = &scan.pixels()[offset + 1..offset + w - 1];
+        for (slot, &px) in white[sy * w + 1..sy * w + w - 1].iter_mut().zip(row) {
             if px < solid_level {
-                dark_lumas.push(px);
+                hist[usize::from(px)] += 1;
+            } else {
+                *slot = true;
+                total_white += 1;
+            }
+        }
+    }
+    let mut max_comp = 0;
+    if total_white > 0 {
+        let stack = &mut scratch.stack;
+        for seed in w + 1..(h - 1) * w {
+            if !white[seed] {
                 continue;
             }
-            total_white += 1;
-            let sidx = sy * iw + sx;
-            if visited[sidx] {
-                continue;
-            }
-            visited[sidx] = true;
-            queue.push_back((sx, sy));
-            let mut size = 0usize;
-            while let Some((lx, ly)) = queue.pop_front() {
+            white[seed] = false;
+            stack.push(seed);
+            let mut size = 0;
+            while let Some(i) = stack.pop() {
                 size += 1;
-                let nx0 = lx.saturating_sub(1);
-                let nx1 = (lx + 1).min(iw - 1);
-                let ny0 = ly.saturating_sub(1);
-                let ny1 = (ly + 1).min(ih - 1);
-                for ny in ny0..=ny1 {
-                    for nx in nx0..=nx1 {
-                        let nidx = ny * iw + nx;
-                        if !visited[nidx] && scan.get(x0 + 1 + nx, y0 + 1 + ny) >= solid_level {
-                            visited[nidx] = true;
-                            queue.push_back((nx, ny));
-                        }
+                for j in [
+                    i - w - 1,
+                    i - w,
+                    i - w + 1,
+                    i - 1,
+                    i + 1,
+                    i + w - 1,
+                    i + w,
+                    i + w + 1,
+                ] {
+                    if white[j] {
+                        white[j] = false;
+                        stack.push(j);
                     }
                 }
             }
             max_comp = max_comp.max(size);
         }
     }
-
-    let (local_faded_ratio, inner_p75_luma) = if dark_lumas.is_empty() {
+    let dark = inner_total - total_white;
+    let (local_faded_ratio, inner_p75_luma) = if dark == 0 {
         (1.0, 255.0)
     } else {
-        dark_lumas.sort_unstable();
-        let ref_dark = dark_lumas[dark_lumas.len() / 10];
-        let p75 = f64::from(dark_lumas[(dark_lumas.len() * 3) / 4]);
-        let faded_thresh = ref_dark.saturating_add(LOCAL_FADED_DELTA);
-        let faded = dark_lumas.iter().filter(|&&v| v >= faded_thresh).count();
-        ((faded as f64) / (dark_lumas.len() as f64), p75)
+        let threshold = quantile(&hist, dark / 10).saturating_add(LOCAL_FADED_DELTA);
+        let faded: usize = hist[usize::from(threshold)..].iter().sum();
+        (
+            faded as f64 / dark as f64,
+            f64::from(quantile(&hist, dark * 3 / 4)),
+        )
     };
 
     (
@@ -283,13 +297,20 @@ fn empty_quality() -> MarkQuality {
     }
 }
 
-fn measure_mark_quality(scan: &Gray, center: Point, paper_level: u8) -> MarkQuality {
+fn measure_mark_quality(
+    scratch: &mut CornerScratch,
+    scan: &Gray,
+    center: Point,
+    paper_level: u8,
+) -> MarkQuality {
     let w = scan.width();
     let h = scan.height();
     if w == 0 || h == 0 || !center.x.is_finite() || !center.y.is_finite() {
         return empty_quality();
     }
-    let radius = ((w.min(h) as f64) * 0.025).round().clamp(28.0, 64.0) as usize;
+    let radius = ((w.min(h) as f64) * 0.025)
+        .round()
+        .clamp(28.0, (WINDOW / 2) as f64) as usize;
     let cx = center.x.round().clamp(0.0, (w - 1) as f64) as usize;
     let cy = center.y.round().clamp(0.0, (h - 1) as f64) as usize;
     let x0 = cx.saturating_sub(radius);
@@ -303,41 +324,32 @@ fn measure_mark_quality(scan: &Gray, center: Point, paper_level: u8) -> MarkQual
 
     // Adaptive solid-ink threshold based on local darkest pixels so lightly-exposed
     // scanners (where intact marks have luma ~90-130) are not falsely rejected.
-    let mut sample_lumas = Vec::with_capacity(625);
+    let mut hist = [0usize; 256];
     let sx0 = cx.saturating_sub(12);
     let sx1 = cx.saturating_add(12).min(w - 1);
     let sy0 = cy.saturating_sub(12);
     let sy1 = cy.saturating_add(12).min(h - 1);
     for y in sy0..=sy1 {
-        for x in sx0..=sx1 {
-            sample_lumas.push(scan.get(x, y));
+        for &px in &scan.pixels()[y * w + sx0..=y * w + sx1] {
+            hist[usize::from(px)] += 1;
         }
     }
-    sample_lumas.sort_unstable();
-    let darkest_core = if sample_lumas.is_empty() {
-        0.0
-    } else {
-        f64::from(sample_lumas[sample_lumas.len() / 8])
-    };
+    let darkest_core = f64::from(quantile(&hist, (sx1 - sx0 + 1) * (sy1 - sy0 + 1) / 8));
     let paper_f = f64::from(paper_level);
     let solid_level = (paper_f * 0.72 + darkest_core * 0.28)
         .clamp((paper_f - 80.0).max(1.0), (paper_f - 40.0).max(1.0)) as u8;
 
     // Measure longest dark horizontal run per row and longest dark vertical run per column
     // near the mark center so adjacent text/lines are stripped out cleanly.
-    let mut row_runs = vec![0usize; win_h];
-    let mut col_runs = vec![0usize; win_w];
-    for (ly, slot) in row_runs.iter_mut().enumerate() {
-        let (run, _, _) = longest_run_covering(win_w, mid_x, |lx| {
-            scan.get(x0 + lx, y0 + ly) < solid_level
-        });
-        *slot = run;
+    let mut row_runs = [0usize; WINDOW];
+    let mut col_runs = [0usize; WINDOW];
+    let pixels = &scan.pixels()[y0 * w..(y1 + 1) * w];
+    for (row, slot) in pixels.chunks_exact(w).zip(&mut row_runs) {
+        let line = &row[x0..=x1];
+        *slot = longest_run_covering(win_w, mid_x, |lx| line[lx] < solid_level).0;
     }
-    for (lx, slot) in col_runs.iter_mut().enumerate() {
-        let (run, _, _) = longest_run_covering(win_h, mid_y, |ly| {
-            scan.get(x0 + lx, y0 + ly) < solid_level
-        });
-        *slot = run;
+    for (lx, slot) in col_runs[..win_w].iter_mut().enumerate() {
+        *slot = longest_run_covering(win_h, mid_y, |ly| pixels[ly * w + x0 + lx] < solid_level).0;
     }
 
     let band_y0 = mid_y.saturating_sub(10);
@@ -345,11 +357,15 @@ fn measure_mark_quality(scan: &Gray, center: Point, paper_level: u8) -> MarkQual
     let band_x0 = mid_x.saturating_sub(10);
     let band_x1 = (mid_x + 10).min(win_w - 1);
     let median_valid = |slice: &[usize]| -> usize {
-        let mut valid: Vec<usize> = slice
-            .iter()
-            .copied()
-            .filter(|&v| v >= MIN_ABS_MARK_DIM)
-            .collect();
+        let mut valid = [0usize; 21];
+        let mut n = 0;
+        for &v in slice {
+            if v >= MIN_ABS_MARK_DIM {
+                valid[n] = v;
+                n += 1;
+            }
+        }
+        let valid = &mut valid[..n];
         if valid.is_empty() {
             return 0;
         }
@@ -397,39 +413,38 @@ fn measure_mark_quality(scan: &Gray, center: Point, paper_level: u8) -> MarkQual
     let mut dark_area = 0usize;
     let mut luma_sum = 0u64;
     let mut has_split_crack = false;
+    let mut counts = [0usize; WINDOW];
     for ly in ry0..=ry1 {
-        let mut row_dark = 0usize;
-        for lx in cx0..=cx1 {
-            let px = scan.get(x0 + lx, y0 + ly);
+        let mut row_dark = 0;
+        for (&px, count) in pixels[ly * w + x0 + cx0..=ly * w + x0 + cx1]
+            .iter()
+            .zip(&mut counts)
+        {
             if px < solid_level {
-                dark_area += 1;
                 row_dark += 1;
+                *count += 1;
                 luma_sum += u64::from(px);
             }
         }
-        // Only flag severe interior splits (< 50% dark) to avoid false positives on 1px scanner streaks.
-        if ly > ry0 + 1 && ly + 1 < ry1 && row_dark * 100 < bbox_w * 50 {
+        dark_area += row_dark;
+        if ly > ry0 + 1 && ly + 1 < ry1 && row_dark * 2 < bbox_w {
             has_split_crack = true;
         }
     }
-    for lx in cx0..=cx1 {
-        if lx <= cx0 + 1 || lx + 1 >= cx1 {
-            continue;
-        }
-        let mut col_dark = 0usize;
-        for ly in ry0..=ry1 {
-            if scan.get(x0 + lx, y0 + ly) < solid_level {
-                col_dark += 1;
-            }
-        }
-        if col_dark * 100 < bbox_h * 50 {
-            has_split_crack = true;
-        }
+    if bbox_w > 4 && counts[2..bbox_w - 2].iter().any(|&n| n * 2 < bbox_h) {
+        has_split_crack = true;
     }
 
     let fill_ratio = (dark_area as f64) / ((bbox_w * bbox_h).max(1) as f64);
-    let (max_inner_hole, inner_white_ratio, local_faded_ratio, inner_p75_luma) =
-        inner_white_stats(scan, x0 + cx0, y0 + ry0, bbox_w, bbox_h, solid_level);
+    let (max_inner_hole, inner_white_ratio, local_faded_ratio, inner_p75_luma) = inner_white_stats(
+        scratch,
+        scan,
+        x0 + cx0,
+        y0 + ry0,
+        bbox_w,
+        bbox_h,
+        solid_level,
+    );
 
     let mean_dark_luma = if dark_area > 0 {
         (luma_sum as f64) / (dark_area as f64)
@@ -461,11 +476,12 @@ fn measure_mark_quality(scan: &Gray, center: Point, paper_level: u8) -> MarkQual
 
 /// Extracts registration mark candidates without retaining image pixels.
 pub fn extract_corner_candidates(scan: &Gray) -> CornerCandidates {
-    let points = detect_solid_marks(scan);
     let paper_level = estimate_paper_level(scan);
+    let points = detect_solid_marks(scan, paper_level);
+    let mut scratch = CornerScratch::default();
     let qualities = points
         .iter()
-        .map(|&p| measure_mark_quality(scan, p, paper_level))
+        .map(|&p| measure_mark_quality(&mut scratch, scan, p, paper_level))
         .collect();
     CornerCandidates {
         points,

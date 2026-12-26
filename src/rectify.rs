@@ -434,7 +434,7 @@ pub struct AutoCorners {
 /// Detects the four outer solid-black corner marks of an answer sheet without
 /// needing a template.
 pub fn detect_auto_corners(scan: &Gray, orientation: AutoOrientation) -> Result<AutoCorners> {
-    let candidates = detect_solid_marks(scan);
+    let candidates = detect_solid_marks(scan, estimate_paper_level(scan));
     if candidates.len() < 4 {
         return Err(Error::Registration(format!(
             "found only {} solid corner mark candidates (need at least 4)",
@@ -503,56 +503,67 @@ pub fn rectify_auto_image(
     Ok((out, detected))
 }
 
+pub(crate) fn estimate_paper_level(scan: &Gray) -> u8 {
+    let pixels = scan.pixels();
+    let mut hist = [[0u32; 256]; 4];
+    let mut groups = pixels.chunks_exact(52);
+    for group in &mut groups {
+        for (lane, sample) in hist.iter_mut().zip(group.chunks_exact(13)) {
+            lane[usize::from(sample[0])] += 1;
+        }
+    }
+    for &px in groups.remainder().iter().step_by(13) {
+        hist[0][usize::from(px)] += 1;
+    }
+    let target_rank = pixels.len().div_ceil(13) * 9 / 10;
+    let mut acc = 0usize;
+    let mut paper = 200u8;
+    for val in 0..256 {
+        acc += hist.iter().map(|lane| lane[val] as usize).sum::<usize>();
+        if acc > target_rank {
+            paper = (val as u8).max(1);
+            break;
+        }
+    }
+    paper
+}
+
 /// Finds isolated solid dark marks (surrounded by paper white) across `scan`.
-pub(crate) fn detect_solid_marks(scan: &Gray) -> Vec<Point> {
+pub(crate) fn detect_solid_marks(scan: &Gray, paper: u8) -> Vec<Point> {
     let (w, h) = (scan.width(), scan.height());
     let (w2, h2) = (w / 2, h / 2);
     if w2 < 32 || h2 < 32 {
         return Vec::new();
     }
     let pixels = scan.pixels();
-    let mut hist = [0u32; 256];
-    let mut sample_count = 0usize;
-    let mut idx = 0usize;
-    while idx < pixels.len() {
-        hist[usize::from(pixels[idx])] += 1;
-        idx += 13;
-        sample_count += 1;
-    }
-    let target_rank = sample_count * 9 / 10;
-    let mut acc = 0usize;
-    let mut paper = 200u8;
-    for (val, &count) in hist.iter().enumerate() {
-        acc += count as usize;
-        if acc > target_rank {
-            paper = (val as u8).max(1);
-            break;
-        }
-    }
-    let ink_level = (f64::from(paper) - 55.0).max(1.0) as u8;
+    let ink_level = paper.saturating_sub(55).max(1);
 
     let stride2 = w2 + 1;
-    let mut int2 = vec![0u32; stride2 * (h2 + 1)];
-    for y2 in 0..h2 {
-        let r0 = &pixels[(y2 * 2) * w..(y2 * 2) * w + w2 * 2];
-        let r1 = &pixels[(y2 * 2 + 1) * w..(y2 * 2 + 1) * w + w2 * 2];
-        let row_off = (y2 + 1) * stride2;
-        let prev_off = y2 * stride2;
-        let mut row_sum = 0u32;
-        for x2 in 0..w2 {
-            let x = x2 * 2;
-            let dark = u32::from(r0[x] < ink_level)
-                + u32::from(r0[x + 1] < ink_level)
-                + u32::from(r1[x] < ink_level)
-                + u32::from(r1[x + 1] < ink_level);
-            row_sum += dark;
-            int2[row_off + x2 + 1] = int2[prev_off + x2 + 1] + row_sum;
+    let mut int2 = vec![0u16; stride2 * (h2 + 1)];
+    for (y, rows) in pixels.chunks_exact(w * 2).enumerate() {
+        let (top, bottom) = rows.split_at(w);
+        let (before, after) = int2.split_at_mut((y + 1) * stride2);
+        let prev = &before[y * stride2 + 1..];
+        let row = &mut after[1..stride2];
+        for ((out, a), b) in row.iter_mut().zip(top.chunks_exact(2)).zip(bottom.chunks_exact(2)) {
+            *out = u16::from(a[0] < ink_level)
+                + u16::from(a[1] < ink_level)
+                + u16::from(b[0] < ink_level)
+                + u16::from(b[1] < ink_level);
+        }
+        let mut sum = 0u16;
+        for (out, &above) in row.iter_mut().zip(prev) {
+            let dark = *out;
+            sum = sum.wrapping_add(dark);
+            *out = above.wrapping_add(sum);
         }
     }
-    let rect_sum = |x0: usize, y0: usize, x1: usize, y1: usize| -> u32 {
-        int2[y1 * stride2 + x1] + int2[y0 * stride2 + x0]
-            - int2[y0 * stride2 + x1]
-            - int2[y1 * stride2 + x0]
+    let rect_sum = |x0: usize, y0: usize, x1: usize, y1: usize| -> u16 {
+        let top = &int2[y0 * stride2..];
+        let bottom = &int2[y1 * stride2..];
+        bottom[x1]
+            .wrapping_sub(top[x1])
+            .wrapping_sub(bottom[x0].wrapping_sub(top[x0]))
     };
 
     // 7x7 at 2x scale (= 14x14 px at 1x) catches solid marks from ~14 px up to
@@ -561,52 +572,76 @@ pub(crate) fn detect_solid_marks(scan: &Gray) -> Vec<Point> {
     // marks near the paper edge are not skipped.
     let probe = 7usize;
     let pad = 14usize;
-    if w2 <= probe || h2 <= probe {
-        return Vec::new();
-    }
-    let inner_max = (probe * probe * 4) as u32;
+    let inner_max = (probe * probe * 4) as u16;
     let inner_min = (inner_max * 80) / 100;
 
-    let mut clusters: Vec<(f64, f64, f64, usize)> = Vec::new();
+    #[derive(Clone, Copy)]
+    struct Cluster {
+        sx: f64,
+        sy: f64,
+        weight: f64,
+        count: usize,
+        center: Point,
+    }
+    let mut clusters: Vec<Cluster> = Vec::new();
+    let mut first_active = 0;
+    let mut blocks = Vec::with_capacity(w2 / 4 + 1);
     for y in 0..=(h2 - probe) {
         let oy0 = y.saturating_sub(pad);
         let oy1 = (y + probe + pad).min(h2);
         let oh = oy1 - oy0;
-        for x in 0..=(w2 - probe) {
-            let inner = rect_sum(x, y, x + probe, y + probe);
-            if inner < inner_min {
-                continue;
+        if y % 2 == 0 {
+            blocks.clear();
+            let bottom = (y + probe + 1).min(h2);
+            for x in (0..=w2 - probe).step_by(4) {
+                if rect_sum(x, y, (x + probe + 3).min(w2), bottom) >= inner_min {
+                    blocks.push(x);
+                }
             }
-            let ox0 = x.saturating_sub(pad);
-            let ox1 = (x + probe + pad).min(w2);
-            let ring_max = ((ox1 - ox0) * oh - probe * probe) * 4;
-            let outer = rect_sum(ox0, oy0, ox1, oy1);
-            let ring_dark = outer.saturating_sub(inner) as usize;
-            if ring_dark * 100 > ring_max * 32 {
-                continue;
-            }
-            let cx = (x as f64 + probe as f64 * 0.5) * 2.0;
-            let cy = (y as f64 + probe as f64 * 0.5) * 2.0;
-            let weight = f64::from(inner);
-            if let Some(c) = clusters.iter_mut().find(|c| {
-                let mx = c.0 / c.2;
-                let my = c.1 / c.2;
-                (mx - cx).abs() < 40.0 && (my - cy).abs() < 40.0
-            }) {
-                c.0 += cx * weight;
-                c.1 += cy * weight;
-                c.2 += weight;
-                c.3 += 1;
-            } else {
-                clusters.push((cx * weight, cy * weight, weight, 1));
+        }
+        for &start in &blocks {
+            for x in start..(start + 4).min(w2 - probe + 1) {
+                let inner = rect_sum(x, y, x + probe, y + probe);
+                if inner < inner_min {
+                    continue;
+                }
+                let ox0 = x.saturating_sub(pad);
+                let ox1 = (x + probe + pad).min(w2);
+                let ring_max = ((ox1 - ox0) * oh - probe * probe) * 4;
+                let outer = rect_sum(ox0, oy0, ox1, oy1);
+                let ring_dark = outer.saturating_sub(inner) as usize;
+                if ring_dark * 100 > ring_max * 32 {
+                    continue;
+                }
+                let cx = (x as f64 + probe as f64 * 0.5) * 2.0;
+                let cy = (y as f64 + probe as f64 * 0.5) * 2.0;
+                let weight = f64::from(inner);
+                while first_active < clusters.len() && cy - clusters[first_active].center.y >= 40.0 {
+                    first_active += 1;
+                }
+                if let Some(c) = clusters[first_active..]
+                    .iter_mut()
+                    .find(|c| cy - c.center.y < 40.0 && (c.center.x - cx).abs() < 40.0)
+                {
+                    c.sx += cx * weight;
+                    c.sy += cy * weight;
+                    c.weight += weight;
+                    c.count += 1;
+                    c.center = Point::new(c.sx / c.weight, c.sy / c.weight);
+                } else {
+                    clusters.push(Cluster {
+                        sx: cx * weight,
+                        sy: cy * weight,
+                        weight,
+                        count: 1,
+                        center: Point::new(cx, cy),
+                    });
+                }
             }
         }
     }
-
-    clusters.retain(|c| c.3 >= 2);
-    // Preserve outer corner candidates from all four quadrants so dense interior
-    // bubble fills or handwriting scribbles cannot evict true corner marks.
-    let mut selected: Vec<(f64, f64, f64, usize)> = Vec::with_capacity(64);
+    clusters.retain(|c| c.count >= 2);
+    let mut selected = Vec::with_capacity(64);
     let mut used = vec![false; clusters.len()];
     let wf = w as f64;
     let hf = h as f64;
@@ -616,8 +651,8 @@ pub(crate) fn detect_solid_marks(scan: &Gray) -> Vec<Point> {
             .iter()
             .enumerate()
             .filter(|&(_, c)| {
-                let mx = c.0 / c.2;
-                let my = c.1 / c.2;
+                let mx = c.center.x;
+                let my = c.center.y;
                 let right = mx >= wf * 0.5;
                 let bottom = my >= hf * 0.5;
                 let idx = usize::from(right) + usize::from(bottom) * 2;
@@ -627,11 +662,8 @@ pub(crate) fn detect_solid_marks(scan: &Gray) -> Vec<Point> {
             .collect();
         // Keep up to 4 closest to the outer corner.
         q_indices.sort_by(|&a, &b| {
-            let da = (clusters[a].0 / clusters[a].2 - corner_x)
-                .hypot(clusters[a].1 / clusters[a].2 - corner_y);
-            let db = (clusters[b].0 / clusters[b].2 - corner_x)
-                .hypot(clusters[b].1 / clusters[b].2 - corner_y);
-            da.total_cmp(&db)
+            let distance = |p: Point| (p.x - corner_x).powi(2) + (p.y - corner_y).powi(2);
+            distance(clusters[a].center).total_cmp(&distance(clusters[b].center))
         });
         for &i in q_indices.iter().take(4) {
             if !used[i] {
@@ -640,7 +672,7 @@ pub(crate) fn detect_solid_marks(scan: &Gray) -> Vec<Point> {
             }
         }
         // Keep up to 4 strongest by weight in the quadrant.
-        q_indices.sort_by(|&a, &b| clusters[b].2.total_cmp(&clusters[a].2));
+        q_indices.sort_by(|&a, &b| clusters[b].weight.total_cmp(&clusters[a].weight));
         for &i in q_indices.iter().take(4) {
             if !used[i] {
                 used[i] = true;
@@ -649,7 +681,7 @@ pub(crate) fn detect_solid_marks(scan: &Gray) -> Vec<Point> {
         }
     }
     let mut rest: Vec<usize> = (0..clusters.len()).filter(|&i| !used[i]).collect();
-    rest.sort_by(|&a, &b| clusters[b].2.total_cmp(&clusters[a].2));
+    rest.sort_by(|&a, &b| clusters[b].weight.total_cmp(&clusters[a].weight));
     for i in rest {
         if selected.len() >= 64 {
             break;
@@ -660,7 +692,7 @@ pub(crate) fn detect_solid_marks(scan: &Gray) -> Vec<Point> {
     // Refine each candidate centre at 1x resolution.
     selected
         .into_iter()
-        .map(|(sx, sy, sw, _)| refine_mark_centroid(scan, Point::new(sx / sw, sy / sw), ink_level))
+        .map(|c| refine_mark_centroid(scan, c.center, ink_level))
         .collect()
 }
 
@@ -676,8 +708,9 @@ fn refine_mark_centroid(scan: &Gray, approx: Point, ink_level: u8) -> Point {
     let y1 = (cy + r).min(scan.height().saturating_sub(1) as isize) as usize;
     let (mut sum_w, mut sum_x, mut sum_y) = (0.0f64, 0.0f64, 0.0f64);
     for y in y0..=y1 {
-        for x in x0..=x1 {
-            let px = scan.get(x, y);
+        let offset = y * scan.width();
+        for (dx, &px) in scan.pixels()[offset + x0..=offset + x1].iter().enumerate() {
+            let x = x0 + dx;
             if px < ink_level {
                 let w = f64::from(ink_level - px);
                 sum_w += w;
@@ -711,54 +744,67 @@ pub(crate) fn match_rectangle(
 ) -> Option<(f64, [Point; 4])> {
     let mut best: Option<(f64, [Point; 4])> = None;
 
-    for i in 0..candidates.len() {
-        let a = candidates[i];
+    let mut sorted: Vec<_> = candidates.iter().copied().enumerate().collect();
+    sorted.sort_unstable_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    let mut best_area = -1.0;
+    for (i, &a) in candidates.iter().enumerate() {
         for j in (i + 1)..candidates.len() {
             let b = candidates[j];
-            let diag = a.distance(b);
-            if diag < min_diag {
+            let diag_sq = (a.x - b.x).powi(2) + (a.y - b.y).powi(2);
+            if diag_sq < min_diag * min_diag {
                 continue;
             }
+            let diag = diag_sq.sqrt();
             let mx = 0.5 * (a.x + b.x);
             let my = 0.5 * (a.y + b.y);
             let r = 0.5 * diag;
             let r_tol = (0.04 * r).max(20.0);
             let sym_tol = (0.04 * r).max(24.0);
 
-            for k in 0..candidates.len() {
-                if k == i || k == j {
+            let high = r + r_tol;
+            if diag * high + (r + high) * sym_tol + 1e-6 < best_area {
+                continue;
+            }
+            let low_sq = (r - r_tol).max(0.0).powi(2);
+            let high_sq = high * high;
+            for (k, &c) in candidates.iter().enumerate() {
+                let dc_sq = (c.x - mx).powi(2) + (c.y - my).powi(2);
+                if dc_sq < low_sq || dc_sq > high_sq || k == i || k == j {
                     continue;
                 }
-                let c = candidates[k];
-                let dc = ((c.x - mx).powi(2) + (c.y - my).powi(2)).sqrt();
-                if (dc - r).abs() > r_tol {
+                let target = Point::new(2.0 * mx - c.x, 2.0 * my - c.y);
+                let start = sorted.partition_point(|(_, p)| p.x < target.x - sym_tol);
+                let mut nearest = sym_tol * sym_tol;
+                let mut l = usize::MAX;
+                for &(idx, p) in &sorted[start..] {
+                    if p.x > target.x + sym_tol {
+                        break;
+                    }
+                    if idx == i || idx == j || idx == k {
+                        continue;
+                    }
+                    let dist = (p.x - target.x).powi(2) + (p.y - target.y).powi(2);
+                    if dist < nearest || (dist == nearest && idx < l) {
+                        nearest = dist;
+                        l = idx;
+                    }
+                }
+                if l <= k || l == usize::MAX {
                     continue;
                 }
-                let target_d = Point::new(2.0 * mx - c.x, 2.0 * my - c.y);
-                let Some((l, d)) = candidates
-                    .iter()
-                    .enumerate()
-                    .filter(|&(idx, _)| idx != i && idx != j && idx != k)
-                    .map(|(idx, &p)| (idx, p))
-                    .min_by(|(_, p1), (_, p2)| {
-                        p1.distance(target_d).total_cmp(&p2.distance(target_d))
-                    })
-                else {
-                    continue;
-                };
-                if l <= k || d.distance(target_d) > sym_tol {
+                let d = candidates[l];
+                if min_side > 0.0
+                    && a.distance(c)
+                        .min(c.distance(b))
+                        .min(b.distance(d))
+                        .min(d.distance(a))
+                        < min_side
+                {
                     continue;
                 }
-                let s1 = a.distance(c);
-                let s2 = c.distance(b);
-                let s3 = b.distance(d);
-                let s4 = d.distance(a);
-                if s1.min(s2).min(s3).min(s4) < min_side {
-                    continue;
-                }
-                // Cross product of (c - a) and (d - a) equals rectangle area.
                 let area = ((c.x - a.x) * (d.y - a.y) - (c.y - a.y) * (d.x - a.x)).abs();
-                if best.as_ref().map_or(true, |b_best| area > b_best.0) && accept([a, c, b, d]) {
+                if area > best_area && accept([a, c, b, d]) {
+                    best_area = area;
                     best = Some((area, [a, c, b, d]));
                 }
             }
@@ -781,43 +827,37 @@ pub(crate) fn match_triple(
     // rectangle (> 1.35x the best 4-corner match, e.g. full sheet vs half-sheet),
     // reconstruct the missing corner.
     let mut best_3: Option<(f64, [Point; 4])> = None;
-    for b_idx in 0..candidates.len() {
-        let b = candidates[b_idx];
-        for a_idx in 0..candidates.len() {
-            if a_idx == b_idx {
-                continue;
+    if min_area > (w + 40.0) * (h + 40.0) {
+        return None;
+    }
+    let mut edges = Vec::with_capacity(candidates.len());
+    let mut threshold = min_area;
+    for (b_idx, &b) in candidates.iter().enumerate() {
+        edges.clear();
+        for (idx, &p) in candidates.iter().enumerate() {
+            let x = p.x - b.x;
+            let y = p.y - b.y;
+            let sq = x * x + y * y;
+            if idx != b_idx && sq >= min_side * min_side {
+                edges.push((p, x, y, sq));
             }
-            let a = candidates[a_idx];
-            let abx = a.x - b.x;
-            let aby = a.y - b.y;
-            let lab = abx.hypot(aby);
-            if lab < min_side {
-                continue;
-            }
-            for (c_idx, &c) in candidates.iter().enumerate().skip(a_idx + 1) {
-                if c_idx == b_idx {
+        }
+        for (idx, &(a, abx, aby, ab_sq)) in edges.iter().enumerate() {
+            for &(c, cbx, cby, cb_sq) in &edges[idx + 1..] {
+                let dot = abx * cbx + aby * cby;
+                if dot * dot > 0.026 * 0.026 * ab_sq * cb_sq {
                     continue;
                 }
-                let cbx = c.x - b.x;
-                let cby = c.y - b.y;
-                let lcb = cbx.hypot(cby);
-                if lcb < min_side {
-                    continue;
-                }
-                // Check right angle at `b` within ~1.5 degrees.
-                let cos_theta = (abx * cbx + aby * cby).abs() / (lab * lcb);
-                if cos_theta > 0.026 {
+                let area = (abx * cby - aby * cbx).abs();
+                if area <= threshold {
                     continue;
                 }
                 let d = Point::new(a.x + c.x - b.x, a.y + c.y - b.y);
                 if d.x < -20.0 || d.y < -20.0 || d.x > w + 20.0 || d.y > h + 20.0 {
                     continue;
                 }
-                let area = (abx * cby - aby * cbx).abs();
-                if area > min_area
-                    && accept([a, b, c, d])
-                    && best_3.as_ref().map_or(true, |b3| area > b3.0)
-                {
+                if accept([a, b, c, d]) {
+                    threshold = area;
                     best_3 = Some((area, [a, b, c, d]));
                 }
             }
