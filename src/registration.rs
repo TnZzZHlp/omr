@@ -972,27 +972,8 @@ fn register_upright_inner(
     options: DetectOptions,
     enforce_extra_marks: bool,
 ) -> Result<Registration> {
-    let registration = match register_by_marks(page, scan, options) {
-        Ok(registration) if has_enough_marks(page, &registration, enforce_extra_marks) => {
-            Ok(registration)
-        }
-        Ok(registration) => {
-            // A scaled/shifted multi-mark sheet can match only a subset of its
-            // marks locally (e.g. 3 of 6); retry globally for a full mark
-            // consensus, but never fall back to translation-only content
-            // alignment (which could accept a 4-corner reverse page).
-            if let Some(global) =
-                register_by_global_marks(page, scan, options, enforce_extra_marks, &[0.55, 0.40])
-            {
-                Ok(global)
-            } else {
-                Err(Error::Registration(format!(
-                    "matched only {} of {} declared registration marks",
-                    registration.image_points.len(),
-                    page.marks.len()
-                )))
-            }
-        }
+    let registration = match register_by_marks(page, scan, options, enforce_extra_marks) {
+        Ok(registration) => Ok(registration),
         Err(mark_error) => {
             if let Some(registration) =
                 register_by_global_marks(page, scan, options, enforce_extra_marks, &[0.55])
@@ -1026,6 +1007,16 @@ fn register_upright_inner(
             }
         }
     }?;
+    if enforce_extra_marks
+        && registration.mode == AlignmentMode::ContentAligned
+        && page.marks.len() >= 6
+        && has_answer_cells(page)
+        && has_partial_marks(page, scan, &registration.transform, options)
+    {
+        return Err(Error::Registration(
+            "partial registration marks cannot be replaced by content alignment".into(),
+        ));
+    }
     if !has_enough_marks(page, &registration, enforce_extra_marks) {
         return Err(Error::Registration(format!(
             "matched only {} of {} declared registration marks",
@@ -1051,6 +1042,28 @@ fn register_upright_inner(
         ));
     }
     Ok(registration)
+}
+
+fn has_partial_marks(
+    page: &Page,
+    scan: &Gray,
+    transform: &Homography,
+    options: DetectOptions,
+) -> bool {
+    let mut search = DarknessSearch::new();
+    let count = page
+        .marks
+        .iter()
+        .filter_map(|mark| Corner::of(mark, page))
+        .filter(|corner| {
+            let p = transform.apply(corner.point);
+            let size = corner.size;
+            let bounds = Rect::new(p.x, p.y, p.x, p.y).expand(size * 0.65);
+            darkness_mark_in_bounds(scan, bounds, size, options, &mut search)
+                .is_some_and(|hit| solid_core(scan, hit, size, options.min_mark_darkness))
+        })
+        .count();
+    count >= 3 && count + 2 <= page.marks.len()
 }
 
 pub(crate) fn has_answer_cells(page: &Page) -> bool {
@@ -1639,6 +1652,15 @@ fn fit_three(
 /// marks are enough for an affine fit, which is what is left when a fold hides
 /// a corner.
 fn fit_consistent(corners: &[Corner], points: &mut [Option<Point>]) -> Result<Coherent> {
+    fit_marks(corners, points, false)
+}
+
+fn fit_marks(
+    corners: &[Corner],
+    points: &mut [Option<Point>],
+    extended: bool,
+) -> Result<Coherent> {
+    let tolerance = if extended { 0.5 } else { 0.3 };
     loop {
         let (src, dst): (Vec<_>, Vec<_>) = corners
             .iter()
@@ -1671,11 +1693,21 @@ fn fit_consistent(corners: &[Corner], points: &mut [Option<Point>]) -> Result<Co
             let corner = &corners[index];
             let width = corner.window.map_or(corner.size, Rect::width);
             let size = width.max(corner.size) * coarse_scale(&similarity);
-            if misfit > (0.3 * size).max(8.0) {
+            if misfit > (tolerance * size).max(8.0) {
                 points[index] = None;
                 continue;
             }
-            Homography::fit(&src, &dst)?
+            let projective = Homography::fit(&src, &dst)?;
+            let unsupported = extended && corners.iter().zip(points.iter()).any(|(corner, hit)| {
+                hit.is_none()
+                    && projective.apply(corner.point).distance(similarity.apply(corner.point))
+                        > corner.size * coarse_scale(&similarity) * 0.5
+            });
+            if unsupported {
+                similarity
+            } else {
+                projective
+            }
         };
         return Ok(Coherent {
             transform,
@@ -1763,7 +1795,12 @@ fn has_paper_border(scan: &Gray, point: Point, size: f64, min_darkness: f64) -> 
 /// missing in pass 1 is searched once more from the three-mark prediction, and
 /// only a hit close to that prediction re-enters, so a hidden mark cannot drag
 /// the transform.
-fn register_by_marks(page: &Page, scan: &Gray, options: DetectOptions) -> Result<Registration> {
+fn register_by_marks(
+    page: &Page,
+    scan: &Gray,
+    options: DetectOptions,
+    enforce_extra_marks: bool,
+) -> Result<Registration> {
     let corners: Vec<Corner> = page
         .marks
         .iter()
@@ -1829,7 +1866,15 @@ fn register_by_marks(page: &Page, scan: &Gray, options: DetectOptions) -> Result
     let best = fit_consistent(&corners, &mut refined)?;
     let matched = best.image_points.len();
     let incomplete_back = corners.len() == 4 && matched == 3 && !has_answer_cells(page);
-    if incomplete_back || (matched >= 4 && matched < corners.len()) {
+    let extended = matched == 3 && corners.len() >= 6 && has_answer_cells(page);
+    if extended && enforce_extra_marks {
+        if let Some(global) =
+            register_by_global_marks(page, scan, options, enforce_extra_marks, &[0.55, 0.40])
+        {
+            return Ok(global);
+        }
+    }
+    if incomplete_back || extended || (matched >= 4 && matched < corners.len()) {
         if let Ok(similarity) =
             Homography::fit_similarity(&best.template_points, &best.image_points)
         {
@@ -1841,14 +1886,14 @@ fn register_by_marks(page: &Page, scan: &Gray, options: DetectOptions) -> Result
                 }
                 let predicted = similarity.apply(corner.point);
                 let size = corner.size * scale;
-                let radius = size * 0.4;
+                let radius = size * if extended { 0.65 } else { 0.4 };
                 let bounds =
                     Rect::new(predicted.x, predicted.y, predicted.x, predicted.y).expand(radius);
                 *point = darkness_mark_in_bounds(scan, bounds, size, options, &mut search).filter(
                     |&p| {
                         p.distance(predicted) <= radius
                             && (has_paper_border(scan, p, size, options.min_mark_darkness)
-                                // Once at least four consistent marks lock the similarity transform,
+                                // Once consistent marks lock the similarity transform,
                                 // use a tighter paper border to recover small marks crowded by
                                 // nearby print such as headers or page-number boxes.
                                 || (corners.len() > 4
@@ -1862,9 +1907,10 @@ fn register_by_marks(page: &Page, scan: &Gray, options: DetectOptions) -> Result
                     },
                 );
             }
-            if refined.iter().all(Option::is_some) {
-                if let Ok(retry) = fit_consistent(&corners, &mut refined) {
-                    if retry.image_points.len() == corners.len()
+            let required = corners.len() - usize::from(extended);
+            if refined.iter().flatten().count() >= required {
+                if let Ok(retry) = fit_marks(&corners, &mut refined, extended) {
+                    if retry.image_points.len() >= required
                         && (!has_answer_cells(page)
                             || crate::orientation::layout_score(page, scan, &retry.transform) > 2.0)
                     {
@@ -1876,7 +1922,15 @@ fn register_by_marks(page: &Page, scan: &Gray, options: DetectOptions) -> Result
             }
         }
     }
-    finish_from(&corners, best)
+    let registration = finish_from(&corners, best)?;
+    if !extended && !has_enough_marks(page, &registration, enforce_extra_marks) {
+        if let Some(global) =
+            register_by_global_marks(page, scan, options, enforce_extra_marks, &[0.55, 0.40])
+        {
+            return Ok(global);
+        }
+    }
+    Ok(registration)
 }
 
 fn solid_core(scan: &Gray, point: Point, size: f64, minimum: f64) -> bool {

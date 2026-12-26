@@ -805,7 +805,15 @@ fn measure_questions(
 ) -> Vec<Vec<CellMeasure>> {
     let (mut rows, grouped) = measure_questions_with_grouping(scan, transform, blocks, options);
     for ((block, row), grouped) in blocks.iter().zip(&mut rows).zip(grouped) {
-        if grouped || !looks_like_printed_row(row, options.decide) {
+        if grouped {
+            continue;
+        }
+        let printed_row = looks_like_printed_row(row, options.decide);
+        let dense_print = !printed_row
+            && row.len() >= 4
+            && row.iter().all(|cell| cell.solid > options.decide.confident_score * 3.0)
+            && fill::decide(row, options.decide).reason == Some(ReviewReason::Multiple);
+        if !dense_print && !printed_row {
             continue;
         }
         let shortest = block
@@ -813,7 +821,11 @@ fn measure_questions(
             .iter()
             .map(|c| c.rect.width().min(c.rect.height()))
             .fold(f64::INFINITY, f64::min);
-        let erode = (shortest / 3.0).ceil() as usize;
+        let erode = if dense_print {
+            (shortest / 4.0).round() as usize
+        } else {
+            (shortest / 3.0).ceil() as usize
+        };
         if erode > options.measure.erode && erode <= options.measure.erode.saturating_mul(3) {
             let retry = fill::measure_solo_block(
                 scan,
@@ -824,7 +836,30 @@ fn measure_questions(
                     ..options.measure
                 },
             );
-            if retry
+            if dense_print {
+                let winner = fill::decide_single_choice(row, options.decide).best;
+                let confirmed = fill::decide(&retry, options.decide);
+                if winner.is_none() || confirmed.needs_review || confirmed.best != winner {
+                    continue;
+                }
+                let lightest = retry.iter().map(|c| c.darkness).fold(f64::INFINITY, f64::min);
+                let cores = fill::measure_solo_block(
+                    scan,
+                    transform,
+                    block,
+                    MeasureOptions {
+                        erode: (erode + 1).min(options.measure.erode.saturating_mul(3)),
+                        ..options.measure
+                    },
+                );
+                if cores.iter().enumerate().all(|(i, cell)| {
+                    Some(i) == winner
+                        || (cell.solid < options.decide.min_score * 0.5
+                            && cell.darkness <= lightest * 1.3)
+                }) {
+                    *row = retry;
+                }
+            } else if retry
                 .iter()
                 .all(|cell| cell.solid < options.decide.min_score * 0.5)
             {
