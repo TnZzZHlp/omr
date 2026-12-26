@@ -1,0 +1,52 @@
+{
+  "page": 0,
+  "template_id": "33727bb62fb747c19f3aaa8834577f55",
+  "registration": {
+    "mode": "CornerRegistered",
+    "max_residual": 3.0,
+    "rotation_deg": -0.08,
+    "scale_x": 0.998,
+    "scale_y": 1.0
+  },
+  "page_number": {
+    "name": "PNO",
+    "selected": "1",
+    "needs_review": false,
+    "confidence": 0.82
+  },
+  "candidate_number": {
+    "value": "0319200647",
+    "digits": [
+      "0",
+      "3",
+      "1",
+      "9",
+      "2",
+      "0",
+      "0",
+      "6",
+      "4",
+      "7"
+    ],
+    "needs_review": false
+  },
+  "absent": false,
+  "selections": [
+    {
+      "question": 2,
+      "name": "2",
+      "selected": "A",
+      "needs_review": false,
+      "confidence": 0.83
+    },
+    {
+      "question": 14,
+      "name": "14",
+      "selected": "C",
+      "needs_review": false,
+      "confidence": 0.83
+    }
+  ],
+  "review_count": 0,
+  "overlay": "000048f4:264ed92e09deb751"
+}

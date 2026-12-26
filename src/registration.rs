@@ -1829,7 +1829,7 @@ fn register_by_marks(page: &Page, scan: &Gray, options: DetectOptions) -> Result
     let best = fit_consistent(&corners, &mut refined)?;
     let matched = best.image_points.len();
     let incomplete_back = corners.len() == 4 && matched == 3 && !has_answer_cells(page);
-    if incomplete_back || (matched >= 4 && matched + 2 <= corners.len()) {
+    if incomplete_back || (matched >= 4 && matched < corners.len()) {
         if let Ok(similarity) =
             Homography::fit_similarity(&best.template_points, &best.image_points)
         {
@@ -1847,7 +1847,17 @@ fn register_by_marks(page: &Page, scan: &Gray, options: DetectOptions) -> Result
                 *point = darkness_mark_in_bounds(scan, bounds, size, options, &mut search).filter(
                     |&p| {
                         p.distance(predicted) <= radius
-                            && has_paper_border(scan, p, size, options.min_mark_darkness)
+                            && (has_paper_border(scan, p, size, options.min_mark_darkness)
+                                // Once at least four consistent marks lock the similarity transform,
+                                // use a tighter paper border to recover small marks crowded by
+                                // nearby print such as headers or page-number boxes.
+                                || (corners.len() > 4
+                                    && has_paper_border(
+                                        scan,
+                                        p,
+                                        size * 0.65,
+                                        options.min_mark_darkness,
+                                    )))
                             && solid_core(scan, p, size, options.min_mark_darkness)
                     },
                 );

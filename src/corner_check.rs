@@ -1,6 +1,11 @@
 use crate::rectify::{detect_solid_marks, match_rectangle, match_triple};
 use crate::{Gray, Point};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+const MIN_MARK_FILL_RATIO: f64 = 0.85;
+const MIN_RELATIVE_AREA_RATIO: f64 = 0.82;
+const MIN_RELATIVE_DIM_RATIO: f64 = 0.80;
 
 /// Position in the scan, before rotation correction.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -95,17 +100,165 @@ fn layout(points: [Point; 4], inferred: bool) -> ([(Point, bool); 4], f64, f64) 
     )
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MarkQuality {
+    fill_ratio: f64,
+    dark_area: usize,
+    bbox_w: usize,
+    bbox_h: usize,
+}
+
 /// Solid marks and scan dimensions retained for repeated geometric checks.
 pub struct CornerCandidates {
     points: Vec<Point>,
+    qualities: Vec<MarkQuality>,
     width: f64,
     height: f64,
 }
 
+fn estimate_paper_level(scan: &Gray) -> u8 {
+    let pixels = scan.pixels();
+    let mut hist = [0u32; 256];
+    let mut sample_count = 0usize;
+    let mut idx = 0usize;
+    while idx < pixels.len() {
+        hist[usize::from(pixels[idx])] += 1;
+        idx += 13;
+        sample_count += 1;
+    }
+    let target_rank = sample_count * 9 / 10;
+    let mut acc = 0usize;
+    for (val, &count) in hist.iter().enumerate() {
+        acc += count as usize;
+        if acc > target_rank {
+            return (val as u8).max(1);
+        }
+    }
+    200
+}
+
+fn measure_mark_quality(scan: &Gray, center: Point, solid_level: u8) -> MarkQuality {
+    let radius = 28isize;
+    let w = scan.width() as isize;
+    let h = scan.height() as isize;
+    if w == 0 || h == 0 {
+        return MarkQuality {
+            fill_ratio: 0.0,
+            dark_area: 0,
+            bbox_w: 0,
+            bbox_h: 0,
+        };
+    }
+    let cx = center.x.round() as isize;
+    let cy = center.y.round() as isize;
+    let x0 = (cx - radius).max(0) as usize;
+    let y0 = (cy - radius).max(0) as usize;
+    let x1 = (cx + radius).min(w - 1) as usize;
+    let y1 = (cy + radius).min(h - 1) as usize;
+    let win_w = x1 - x0 + 1;
+    let win_h = y1 - y0 + 1;
+
+    // Pick the dark pixel closest to `center` (within 8 px) as the BFS seed.
+    let mut seed: Option<(usize, usize)> = None;
+    let mut best_dist = usize::MAX;
+    let target_x = cx.clamp(0, w - 1) as usize;
+    let target_y = cy.clamp(0, h - 1) as usize;
+    for y in y0..=y1 {
+        let dy = y.abs_diff(target_y);
+        if dy > 8 {
+            continue;
+        }
+        for x in x0..=x1 {
+            let dx = x.abs_diff(target_x);
+            if dx > 8 {
+                continue;
+            }
+            if scan.get(x, y) < solid_level {
+                let d2 = dx * dx + dy * dy;
+                if d2 < best_dist {
+                    best_dist = d2;
+                    seed = Some((x - x0, y - y0));
+                }
+            }
+        }
+    }
+    let Some((sx, sy)) = seed else {
+        return MarkQuality {
+            fill_ratio: 0.0,
+            dark_area: 0,
+            bbox_w: 0,
+            bbox_h: 0,
+        };
+    };
+
+    let mut visited = vec![false; win_w * win_h];
+    let mut queue = VecDeque::new();
+    visited[sy * win_w + sx] = true;
+    queue.push_back((sx, sy));
+
+    let mut min_x = sx;
+    let mut max_x = sx;
+    let mut min_y = sy;
+    let mut max_y = sy;
+    let mut dark_area = 0usize;
+
+    while let Some((lx, ly)) = queue.pop_front() {
+        dark_area += 1;
+        min_x = min_x.min(lx);
+        max_x = max_x.max(lx);
+        min_y = min_y.min(ly);
+        max_y = max_y.max(ly);
+
+        let nx0 = lx.saturating_sub(1);
+        let nx1 = (lx + 1).min(win_w - 1);
+        let ny0 = ly.saturating_sub(1);
+        let ny1 = (ly + 1).min(win_h - 1);
+        for ny in ny0..=ny1 {
+            for nx in nx0..=nx1 {
+                let idx = ny * win_w + nx;
+                if !visited[idx] && scan.get(x0 + nx, y0 + ny) < solid_level {
+                    visited[idx] = true;
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+    }
+
+    let bbox_w = max_x - min_x + 1;
+    let bbox_h = max_y - min_y + 1;
+    // Count all dark pixels inside the mark's bounding box (including disconnected dark fragments
+    // inside the same box, though fill_ratio still catches holes and missing chunks).
+    let mut box_dark = 0usize;
+    for ly in min_y..=max_y {
+        for lx in min_x..=max_x {
+            if scan.get(x0 + lx, y0 + ly) < solid_level {
+                box_dark += 1;
+            }
+        }
+    }
+    let bbox_area = (bbox_w * bbox_h).max(1);
+    let fill_ratio = (box_dark as f64) / (bbox_area as f64);
+
+    MarkQuality {
+        fill_ratio,
+        dark_area: dark_area.max(box_dark),
+        bbox_w,
+        bbox_h,
+    }
+}
+
 /// Extracts registration mark candidates without retaining image pixels.
 pub fn extract_corner_candidates(scan: &Gray) -> CornerCandidates {
+    let points = detect_solid_marks(scan);
+    let paper = estimate_paper_level(scan);
+    let solid_level = (f64::from(paper) - 85.0).max(1.0) as u8;
+    let qualities = points
+        .iter()
+        .map(|&p| measure_mark_quality(scan, p, solid_level))
+        .collect();
     CornerCandidates {
-        points: detect_solid_marks(scan),
+        points,
+        qualities,
         width: scan.width() as f64,
         height: scan.height() as f64,
     }
@@ -131,6 +284,77 @@ impl CornerCheckOptions {
 /// Detects and checks registration marks in a grayscale scan.
 pub fn check_corners(scan: &Gray, options: CornerCheckOptions) -> CornerCheckResult {
     check_corner_candidates(&extract_corner_candidates(scan), options)
+}
+
+fn reference_metric(values: &mut [usize]) -> usize {
+    if values.is_empty() {
+        return 0;
+    }
+    values.sort_unstable();
+    // Use the second-largest value when >= 3 corners are present so one damaged
+    // or clipped mark cannot drag down the reference benchmark.
+    if values.len() >= 3 {
+        values[values.len() - 2]
+    } else {
+        values[values.len() - 1]
+    }
+}
+
+fn quality_for_point(scan: &CornerCandidates, point: Point) -> Option<MarkQuality> {
+    scan.points
+        .iter()
+        .position(|p| p.distance(point) < 1e-6)
+        .and_then(|idx| scan.qualities.get(idx).copied())
+}
+
+fn apply_integrity_checks(
+    scan: &CornerCandidates,
+    points: &mut [(Point, bool); 4],
+) -> CornerCheckStatus {
+    let mut areas = Vec::with_capacity(4);
+    let mut widths = Vec::with_capacity(4);
+    let mut heights = Vec::with_capacity(4);
+    let mut qualities = [None; 4];
+
+    for (i, &(point, is_missing)) in points.iter().enumerate() {
+        if is_missing {
+            continue;
+        }
+        if let Some(q) = quality_for_point(scan, point) {
+            qualities[i] = Some(q);
+            areas.push(q.dark_area);
+            widths.push(q.bbox_w);
+            heights.push(q.bbox_h);
+        }
+    }
+
+    let ref_area = reference_metric(&mut areas) as f64;
+    let ref_w = reference_metric(&mut widths) as f64;
+    let ref_h = reference_metric(&mut heights) as f64;
+
+    let mut missing_count = 0usize;
+    for (i, (_, is_missing)) in points.iter_mut().enumerate() {
+        if *is_missing {
+            missing_count += 1;
+            continue;
+        }
+        let intact = qualities[i].is_some_and(|q| {
+            q.fill_ratio >= MIN_MARK_FILL_RATIO
+                && (q.dark_area as f64) >= ref_area * MIN_RELATIVE_AREA_RATIO
+                && (q.bbox_w as f64) >= ref_w * MIN_RELATIVE_DIM_RATIO
+                && (q.bbox_h as f64) >= ref_h * MIN_RELATIVE_DIM_RATIO
+        });
+        if !intact {
+            *is_missing = true;
+            missing_count += 1;
+        }
+    }
+
+    match missing_count {
+        0 => CornerCheckStatus::Ok,
+        1 => CornerCheckStatus::SingleCornerMissing,
+        _ => CornerCheckStatus::MultiCornerMissing,
+    }
 }
 
 /// Checks cached candidates without decoding or scanning the image again.
@@ -168,15 +392,18 @@ pub fn check_corner_candidates(
         None
     };
     let (quad, inferred) = if let Some((_, q)) = best_3 {
-        result.status = CornerCheckStatus::SingleCornerMissing;
         (q, true)
     } else if let Some((_, q)) = best_4 {
-        result.status = CornerCheckStatus::Ok;
         (q, false)
     } else {
         return result;
     };
-    let (points, x, y) = layout(quad, inferred);
+    let (mut points, x, y) = layout(quad, inferred);
+    let status = apply_integrity_checks(scan, &mut points);
+    result.status = status;
+    if status == CornerCheckStatus::MultiCornerMissing {
+        return result;
+    }
     result.span_w = Some(x);
     result.span_h = Some(y);
     use CornerSlot::{BottomLeft, BottomRight, TopLeft, TopRight};

@@ -589,7 +589,12 @@ fn column_baseline_with_clean_count(patches: &[&Patch], lightest: f64) -> (Optio
         return (None, 0);
     }
     let fractions: Vec<f64> = patches.iter().map(|p| deep_ink_fraction(p)).collect();
-    let cleanest = fractions.iter().copied().fold(f64::MAX, f64::min);
+    let cleanest = patches
+        .iter()
+        .zip(&fractions)
+        .filter(|(patch, _)| patch.mean() >= lightest - BASELINE_MEAN_MARGIN)
+        .map(|(_, &fraction)| fraction)
+        .fold(f64::MAX, f64::min);
     let clean: Vec<&Patch> = patches
         .iter()
         .zip(&fractions)
@@ -1175,6 +1180,16 @@ pub fn erode(mask: &[bool], width: usize, height: usize, size: usize) -> Vec<boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solid_black_patch_cannot_set_the_clean_ink_threshold() {
+        let printed = Patch::from_values(vec![0.0, 255.0, 255.0], 3, 1);
+        let filled = Patch::from_values(vec![0.0; 3], 3, 1);
+        let (_, clean) = column_baseline_with_clean_count(&[&printed, &printed, &filled], 170.0);
+        assert_eq!(clean, 2);
+        let (_, clean) = column_baseline_with_clean_count(&[&filled; 3], 170.0);
+        assert_eq!(clean, 0);
+    }
 
     fn cell(solid: f64, mean_level: f64, darkness: f64) -> CellMeasure {
         CellMeasure {

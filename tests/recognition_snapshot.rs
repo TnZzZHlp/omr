@@ -873,6 +873,68 @@ fn case_20_clipped_mark_respects_strict_darkness() {
 }
 
 #[test]
+fn case_21_recovers_all_marks_and_rejects_swapped_pages() {
+    let suite = cases_root().join("21");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    for sample in 1..=8 {
+        for page in 0..2 {
+            let scan = Gray::open(suite.join(format!("data/{sample}/{}.jpg", page + 1))).expect("scan loads");
+            let result = omr::register_scan(&template, page, &scan, None, Options::default()).expect("scan registers");
+            assert_eq!(
+                result.registration.corners.len(),
+                template.pages[page].marks.len()
+            );
+            if sample == 3 && page == 0 {
+                let number = result.candidate_number.expect("candidate number detected");
+                assert_eq!(number.value, "0164200101");
+                assert!(!number.needs_review);
+            }
+            assert!(
+                omr::register_scan(&template, 1 - page, &scan, None, Options::default()).is_err(),
+                "sample {sample}, page {page} matched the opposite side"
+            );
+        }
+    }
+}
+
+#[test]
+fn case_21_rejects_blank_page() {
+    let suite = cases_root().join("21");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let blank = Gray::new(2301, 1592, vec![255; 2301 * 1592]).expect("white raster");
+    for page in 0..2 {
+        assert!(omr::register_scan(&template, page, &blank, None, Options::default()).is_err());
+    }
+}
+
+#[test]
+fn case_21_uniform_dark_page_fails_registration() {
+    let suite = cases_root().join("21");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let dark = Gray::new(2301, 1592, vec![0; 2301 * 1592]).expect("black raster");
+    for page in 0..2 {
+        assert!(omr::register_scan(&template, page, &dark, None, Options::default()).is_err());
+    }
+}
+
+#[test]
+fn case_21_recovery_preserves_strict_darkness() {
+    let suite = cases_root().join("21");
+    let template = Template::open(template_of(&suite)).expect("template parses");
+    let scan = Gray::open(suite.join("data/4/1.jpg")).expect("front loads");
+    let mut options = Options::default();
+    options.registration.min_mark_darkness = 220.0;
+    if let Ok(result) = omr::register_scan(&template, 0, &scan, None, options) {
+        assert_eq!(result.registration.mode, omr::AlignmentMode::ContentAligned);
+    }
+    if let Ok((_, registration)) =
+        omr::rectify_scan(&template, 0, &scan, options, omr::RectifyOptions::default())
+    {
+        assert_eq!(registration.mode, omr::AlignmentMode::ContentAligned);
+    }
+}
+
+#[test]
 fn single_choice_multiple_marks_returns_darkest_option() {
     let suite = cases_root().join("1");
     let template = Template::open(template_of(&suite)).expect("template parses");
