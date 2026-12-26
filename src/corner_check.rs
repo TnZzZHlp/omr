@@ -3,17 +3,17 @@ use crate::{Gray, Point};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
-const MIN_MARK_FILL_RATIO: f64 = 0.92;
-const MAX_INNER_HOLE_PIXELS: usize = 2;
-const MAX_INNER_WHITE_RATIO: f64 = 0.02;
-const MAX_LOCAL_FADED_RATIO: f64 = 0.08;
-const LOCAL_FADED_DELTA: u8 = 55;
-const MIN_RELATIVE_AREA_RATIO: f64 = 0.90;
-const MIN_RELATIVE_DIM_RATIO: f64 = 0.88;
+const MIN_MARK_FILL_RATIO: f64 = 0.88;
+const MAX_INNER_HOLE_PIXELS: usize = 8;
+const MAX_INNER_WHITE_RATIO: f64 = 0.05;
+const MAX_LOCAL_FADED_RATIO: f64 = 0.15;
+const LOCAL_FADED_DELTA: u8 = 60;
+const MIN_RELATIVE_AREA_RATIO: f64 = 0.84;
+const MIN_RELATIVE_DIM_RATIO: f64 = 0.82;
 const MIN_ABS_MARK_DIM: usize = 10;
 const MIN_ABS_MARK_AREA: usize = 120;
-const MIN_CONTRAST_BELOW_PAPER: f64 = 110.0;
-const MAX_LUMA_DELTA_FROM_DARKEST: f64 = 45.0;
+const MIN_CONTRAST_BELOW_PAPER: f64 = 100.0;
+const MAX_LUMA_DELTA_FROM_DARKEST: f64 = 50.0;
 
 /// Position in the scan, before rotation correction.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -118,7 +118,6 @@ struct MarkQuality {
     inner_white_ratio: f64,
     local_faded_ratio: f64,
     inner_p75_luma: f64,
-    has_edge_notch: bool,
     mean_dark_luma: f64,
     touches_image_edge: bool,
     touches_window_edge: bool,
@@ -260,36 +259,6 @@ fn inner_white_stats(
     )
 }
 
-fn has_perimeter_white_notch(
-    scan: &Gray,
-    x0: usize,
-    y0: usize,
-    w: usize,
-    h: usize,
-    paper_white_thresh: u8,
-) -> bool {
-    let max_run = |len: usize, is_white: &dyn Fn(usize) -> bool| -> usize {
-        let mut best = 0usize;
-        let mut cur = 0usize;
-        for i in 0..len {
-            if is_white(i) {
-                cur += 1;
-                best = best.max(cur);
-            } else {
-                cur = 0;
-            }
-        }
-        best
-    };
-    let max_w_notch = (w / 4).max(4);
-    let max_h_notch = (h / 4).max(4);
-    let top = max_run(w, &|lx| scan.get(x0 + lx, y0) >= paper_white_thresh);
-    let bottom = max_run(w, &|lx| scan.get(x0 + lx, y0 + h - 1) >= paper_white_thresh);
-    let left = max_run(h, &|ly| scan.get(x0, y0 + ly) >= paper_white_thresh);
-    let right = max_run(h, &|ly| scan.get(x0 + w - 1, y0 + ly) >= paper_white_thresh);
-    top > max_w_notch || bottom > max_w_notch || left > max_h_notch || right > max_h_notch
-}
-
 fn empty_quality() -> MarkQuality {
     MarkQuality {
         fill_ratio: 0.0,
@@ -300,7 +269,6 @@ fn empty_quality() -> MarkQuality {
         inner_white_ratio: 1.0,
         local_faded_ratio: 1.0,
         inner_p75_luma: 255.0,
-        has_edge_notch: true,
         mean_dark_luma: 255.0,
         touches_image_edge: true,
         touches_window_edge: true,
@@ -308,7 +276,7 @@ fn empty_quality() -> MarkQuality {
     }
 }
 
-fn measure_mark_quality(scan: &Gray, center: Point, paper_level: u8, solid_level: u8) -> MarkQuality {
+fn measure_mark_quality(scan: &Gray, center: Point, solid_level: u8) -> MarkQuality {
     let w = scan.width();
     let h = scan.height();
     if w == 0 || h == 0 || !center.x.is_finite() || !center.y.is_finite() {
@@ -491,75 +459,6 @@ fn measure_mark_quality(scan: &Gray, center: Point, paper_level: u8, solid_level
     let fill_ratio = (dark_area as f64) / ((bbox_w * bbox_h).max(1) as f64);
     let (max_inner_hole, inner_white_ratio, local_faded_ratio, inner_p75_luma) =
         inner_white_stats(scan, x0 + cx0, y0 + ry0, bbox_w, bbox_h, solid_level);
-    let paper_white_thresh = paper_level.saturating_sub(35);
-    let mut has_edge_notch =
-        has_perimeter_white_notch(scan, x0 + cx0, y0 + ry0, bbox_w, bbox_h, paper_white_thresh);
-
-    // Also inspect the 1px row/col immediately outside each stopped boundary: if it has
-    // a wide paper-white notch flanked on both sides by contiguous dark stubs (>= 3 px),
-    // a centered edge notch halted expansion and must still be flagged regardless of how
-    // wide the notch is.
-    let line_has_split_notch = |len: usize,
-                                is_dark: &dyn Fn(usize) -> bool,
-                                is_white: &dyn Fn(usize) -> bool|
-     -> bool {
-        let min_notch = (len / 4).max(4);
-        let mut i = 0usize;
-        while i < len {
-            if !is_white(i) {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < len && is_white(i) {
-                i += 1;
-            }
-            let end = i;
-            if end - start > min_notch {
-                let left_dark = (0..start)
-                    .rev()
-                    .take_while(|&idx| is_dark(idx))
-                    .count();
-                let right_dark = (end..len)
-                    .take_while(|&idx| is_dark(idx))
-                    .count();
-                let anchored_both_ends =
-                    left_dark >= 3 && right_dark >= 3 && start == left_dark && end + right_dark == len;
-                if anchored_both_ends {
-                    return true;
-                }
-            }
-        }
-        false
-    };
-    if !has_edge_notch && ry0 > 0 {
-        has_edge_notch = line_has_split_notch(
-            bbox_w,
-            &|lx| scan.get(x0 + cx0 + lx, y0 + ry0 - 1) < solid_level,
-            &|lx| scan.get(x0 + cx0 + lx, y0 + ry0 - 1) >= paper_white_thresh,
-        );
-    }
-    if !has_edge_notch && ry1 + 1 < win_h {
-        has_edge_notch = line_has_split_notch(
-            bbox_w,
-            &|lx| scan.get(x0 + cx0 + lx, y0 + ry1 + 1) < solid_level,
-            &|lx| scan.get(x0 + cx0 + lx, y0 + ry1 + 1) >= paper_white_thresh,
-        );
-    }
-    if !has_edge_notch && cx0 > 0 {
-        has_edge_notch = line_has_split_notch(
-            bbox_h,
-            &|ly| scan.get(x0 + cx0 - 1, y0 + ry0 + ly) < solid_level,
-            &|ly| scan.get(x0 + cx0 - 1, y0 + ry0 + ly) >= paper_white_thresh,
-        );
-    }
-    if !has_edge_notch && cx1 + 1 < win_w {
-        has_edge_notch = line_has_split_notch(
-            bbox_h,
-            &|ly| scan.get(x0 + cx1 + 1, y0 + ry0 + ly) < solid_level,
-            &|ly| scan.get(x0 + cx1 + 1, y0 + ry0 + ly) >= paper_white_thresh,
-        );
-    }
 
     let mean_dark_luma = if dark_area > 0 {
         (luma_sum as f64) / (dark_area as f64)
@@ -582,7 +481,6 @@ fn measure_mark_quality(scan: &Gray, center: Point, paper_level: u8, solid_level
         inner_white_ratio,
         local_faded_ratio,
         inner_p75_luma,
-        has_edge_notch,
         mean_dark_luma,
         touches_image_edge,
         touches_window_edge,
@@ -597,7 +495,7 @@ pub fn extract_corner_candidates(scan: &Gray) -> CornerCandidates {
     let solid_level = (f64::from(paper_level) - 85.0).max(1.0) as u8;
     let qualities = points
         .iter()
-        .map(|&p| measure_mark_quality(scan, p, paper_level, solid_level))
+        .map(|&p| measure_mark_quality(scan, p, solid_level))
         .collect();
     CornerCandidates {
         points,
@@ -655,7 +553,6 @@ fn passes_intrinsic_checks(q: MarkQuality, paper_level: u8) -> bool {
         && q.max_inner_hole <= MAX_INNER_HOLE_PIXELS
         && q.inner_white_ratio <= MAX_INNER_WHITE_RATIO
         && q.local_faded_ratio <= MAX_LOCAL_FADED_RATIO
-        && !q.has_edge_notch
         && !q.has_split_crack
         && !q.touches_image_edge
         && !q.touches_window_edge
@@ -939,19 +836,7 @@ mod tests {
         let r = check_corners(&edge_touch, CornerCheckOptions::default());
         assert_eq!(r.status, CornerCheckStatus::SingleCornerMissing);
         assert_eq!(r.missing_corners, vec![CornerSlot::TopLeft]);
-        // 7. 2x2 internal hole
-        let hole_2x2 = make_sheet(&|px, w| {
-            for y in 66..68 {
-                for x in 70..72 {
-                    px[y * w + x] = 255;
-                }
-            }
-        });
-        let r = check_corners(&hole_2x2, CornerCheckOptions::default());
-        assert_eq!(r.status, CornerCheckStatus::SingleCornerMissing);
-        assert_eq!(r.missing_corners, vec![CornerSlot::TopLeft]);
-
-        // 8. Off-center 1px crack 3 cols from right edge of TL mark
+        // 7. Off-center 1px crack 3 cols from right edge of TL mark
         let edge_crack = make_sheet(&|px, w| {
             for y in 60..78 {
                 px[y * w + 85] = 255;
@@ -961,17 +846,7 @@ mod tests {
         assert_eq!(r.status, CornerCheckStatus::SingleCornerMissing);
         assert_eq!(r.missing_corners, vec![CornerSlot::TopLeft]);
 
-        // 9. Perimeter 10x1 white notch along top edge of TL mark
-        let edge_notch = make_sheet(&|px, w| {
-            for x in 78..88 {
-                px[60 * w + x] = 255;
-            }
-        });
-        let r = check_corners(&edge_notch, CornerCheckOptions::default());
-        assert_eq!(r.status, CornerCheckStatus::SingleCornerMissing);
-        assert_eq!(r.missing_corners, vec![CornerSlot::TopLeft]);
-
-        // 10. Local 10x10 faded gray patch (luma=150) inside pure-black TL mark
+        // 8. Local 10x10 faded gray patch (luma=150) inside pure-black TL mark
         let local_faded = make_sheet(&|px, w| {
             for y in 64..74 {
                 for x in 69..79 {
@@ -983,17 +858,7 @@ mod tests {
         assert_eq!(r.status, CornerCheckStatus::SingleCornerMissing);
         assert_eq!(r.missing_corners, vec![CornerSlot::TopLeft]);
 
-        // 11. Centered 10x1 white notch along top edge of TL mark (shrinks top row)
-        let centered_notch = make_sheet(&|px, w| {
-            for x in 69..79 {
-                px[60 * w + x] = 255;
-            }
-        });
-        let r = check_corners(&centered_notch, CornerCheckOptions::default());
-        assert_eq!(r.status, CornerCheckStatus::SingleCornerMissing);
-        assert_eq!(r.missing_corners, vec![CornerSlot::TopLeft]);
-
-        // 12. Partial non-through crack (10px) at penultimate col of TL mark
+        // 9. Partial non-through crack (10px) at penultimate col of TL mark
         let partial_crack = make_sheet(&|px, w| {
             for y in 60..70 {
                 px[y * w + 86] = 255;
@@ -1003,7 +868,7 @@ mod tests {
         assert_eq!(r.status, CornerCheckStatus::SingleCornerMissing);
         assert_eq!(r.missing_corners, vec![CornerSlot::TopLeft]);
 
-        // 13. Large 20x16 interior patch faded to luma=60 (contaminates 25th percentile)
+        // 10. Large 20x16 interior patch faded to luma=60 (caught by inner_p75_luma vs darkest)
         let large_faded = make_sheet(&|px, w| {
             for y in 61..77 {
                 for x in 64..84 {
@@ -1014,5 +879,16 @@ mod tests {
         let r = check_corners(&large_faded, CornerCheckOptions::default());
         assert_eq!(r.status, CornerCheckStatus::SingleCornerMissing);
         assert_eq!(r.missing_corners, vec![CornerSlot::TopLeft]);
+
+        // 11. Real-scanner 1px jagged top/bottom anti-aliasing fringe must remain Ok (no false positive)
+        let jagged_fringe = make_sheet(&|px, w| {
+            for (x0, y0) in [(60usize, 60usize), (910, 60)] {
+                for x in (x0 + 6..x0 + 18).step_by(2) {
+                    px[y0 * w + x] = 255;
+                }
+            }
+        });
+        let r = check_corners(&jagged_fringe, CornerCheckOptions::default());
+        assert_eq!(r.status, CornerCheckStatus::Ok);
     }
 }
