@@ -564,7 +564,64 @@ fn read_page_with_mode(
             } else {
                 MULTIPLE_MARGIN
             };
-            read_multiple(block, cells, options.decide, margin, weight)
+            let lightest = cells.iter().map(|c| c.solid).fold(f64::MAX, f64::min);
+            let all_dark = lightest >= 0.55 && cells.iter().all(|cell| cell.darkness >= 128.0);
+            let baseline = if all_dark { 0.0 } else { lightest };
+            let mut reading = read_multiple(block, cells, options.decide, margin, weight, baseline);
+            let retry_margin = margin * 0.5;
+            if grouped
+                || reading.selected.len() >= 2
+                || cells.iter().all(|c| c.solid < lightest + retry_margin)
+            {
+                return reading;
+            }
+            let inset = options.measure.solo_inset;
+            let ink_margin = options.measure.ink_margin.max(100.0);
+            let mut cores = fill::measure_solo_interior_block(
+                scan,
+                response_transform,
+                block,
+                MeasureOptions {
+                    erode: options.measure.erode.max(3),
+                    ink_margin,
+                    solo_inset: if (inset - MeasureOptions::default().solo_inset).abs()
+                        < f64::EPSILON
+                    {
+                        0.07
+                    } else {
+                        inset
+                    },
+                },
+            );
+            let blank = cores.iter().map(|c| c.solid).fold(f64::MAX, f64::min);
+            let centers = fill::measure_solo_interior_block(
+                scan,
+                response_transform,
+                block,
+                MeasureOptions {
+                    erode: 1,
+                    ink_margin,
+                    solo_inset: 0.4,
+                },
+            );
+            for (core, center) in cores.iter_mut().zip(centers) {
+                if center.solid <= 1.0 / 3.0 {
+                    core.solid = blank;
+                }
+            }
+            let retry = read_multiple(block, &cores, options.decide, retry_margin, weight, blank);
+            if retry.selected.len() < 2 {
+                return reading;
+            }
+            if reading
+                .selected
+                .iter()
+                .any(|label| !retry.selected.contains(label))
+            {
+                reading.needs_review = true;
+                return reading;
+            }
+            retry
         })
         .collect();
     multiple.sort_by_key(|m| m.question.unwrap_or(u32::MAX));
@@ -666,15 +723,6 @@ fn read_candidate_number(
     })
 }
 
-/// Margin by which a cell must out-ink the lightest cell of its own row before
-/// it counts as marked in a multiple-select question.
-///
-/// A multiple-select row cannot lean on a column baseline the way a
-/// single-choice row does: a page carries only a handful of such rows, and when
-/// every one is answered there is no clean row left, so the median would be a
-/// mark. The lightest cell of the row is the printed bracket unchanged, which
-/// makes it the reference the other cells can be compared against — pencil lifts
-/// a cell well clear of it, printing noise does not.
 const MULTIPLE_MARGIN: f64 = 0.20;
 
 /// Lower margin when multiple-select rows are measured against a column
@@ -682,22 +730,16 @@ const MULTIPLE_MARGIN: f64 = 0.20;
 /// zero rather than ~0.15.
 const MULTIPLE_GROUP_MARGIN: f64 = 0.14;
 
-/// Reads a multiple-select question: every option clearly darker than the
-/// lightest option of the same row is reported.
 fn read_multiple(
     block: &Block,
     cells: &[CellMeasure],
     options: DecideOptions,
     margin: f64,
     weight: f64,
+    baseline: f64,
 ) -> MultipleSelection {
     let best = cells.iter().map(|c| c.solid).fold(0.0f64, f64::max);
-    let lightest = cells.iter().map(|c| c.solid).fold(f64::MAX, f64::min);
-    // A page whose multiple-select rows are all answered has no unmarked
-    // reference left, so the row's own lightest cell stands in for it and the
-    // margin does the separating. `min_score` keeps an almost empty row from
-    // voting on noise alone.
-    let floor = (lightest + margin).max(options.min_score);
+    let floor = (baseline + margin).max(options.min_score);
     let marked = best >= floor;
 
     let selected: Vec<String> = block
@@ -720,7 +762,7 @@ fn read_multiple(
         answered: !selected.is_empty(),
         needs_review: (!marked && best > options.min_score) || selected.is_empty(),
         confidence: if marked {
-            ((best - lightest) / margin).clamp(0.0, 1.0) * weight
+            ((best - baseline) / margin).clamp(0.0, 1.0) * weight
         } else {
             0.0
         },
@@ -1068,6 +1110,79 @@ fn selection_from_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiple_blank_print_and_shading_are_not_all_selected() {
+        let mut template = Template::open("tests/cases/23/23.json").expect("template");
+        template.pages[0].blocks.retain(|b| b.question == Some(36));
+        for (borders, filled_a, shift) in [
+            ([0; 4], false, 0),
+            ([3; 4], false, 0),
+            ([3, 3, 2, 2], false, 0),
+            ([3, 3, 2, 2], true, 0),
+            ([3, 3, 1, 1], false, 0),
+            ([3, 3, 1, 1], false, 1),
+            ([3, 3, 1, 1], false, 270),
+        ] {
+            let mut pixels = vec![255; 270 * 960];
+            for (left, border) in [126, 163, 201, 238].into_iter().zip(borders) {
+                for y in 0..9 {
+                    for x in 0..28 {
+                        if border == 0 {
+                            pixels[(945 + y) * 270 + left + x] = 220;
+                        } else if (8..20).contains(&x)
+                            && (!(8 + border..20 - border).contains(&x)
+                                || !(border..9 - border).contains(&y))
+                        {
+                            pixels[(945 + y) * 270 + left + x + shift] = 0;
+                        }
+                    }
+                }
+            }
+            if filled_a {
+                for y in 945..954 {
+                    pixels[y * 270 + 129..y * 270 + 151].fill(0);
+                }
+            }
+            let scan = Gray::new(270, 960, pixels).expect("scan");
+            let result = read_with_transform(
+                &template,
+                0,
+                &scan,
+                Homography::identity(),
+                Options::default(),
+            )
+            .expect("reading");
+            let expected: &[&str] = if filled_a { &["A"] } else { &[] };
+            assert_eq!(
+                result.multiple[0].selected, expected,
+                "borders={borders:?}, shift={shift}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_retry_preserves_the_original_mark() {
+        let mut template = Template::open("tests/cases/23/23.json").expect("template");
+        template.pages[0].blocks.retain(|b| b.question == Some(36));
+        let mut pixels = vec![255; 270 * 960];
+        for (left, width, height, ink) in [(129, 22, 9, 175), (173, 8, 6, 0), (211, 8, 6, 0)] {
+            for y in 945..945 + height {
+                pixels[y * 270 + left..y * 270 + left + width].fill(ink);
+            }
+        }
+        let scan = Gray::new(270, 960, pixels).expect("scan");
+        let result = read_with_transform(
+            &template,
+            0,
+            &scan,
+            Homography::identity(),
+            Options::default(),
+        )
+        .expect("reading");
+        assert!(result.multiple[0].selected.iter().any(|label| label == "A"));
+        assert!(result.multiple[0].needs_review);
+    }
 
     #[test]
     fn partial_double_mark_is_not_uniform_print() {
