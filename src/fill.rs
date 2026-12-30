@@ -16,7 +16,7 @@
 
 use crate::geometry::{Homography, Point, Rect};
 use crate::gray::Gray;
-use crate::template::Block;
+use crate::template::{Block, BlockKind};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::Serialize;
@@ -882,12 +882,17 @@ pub fn measure_group(
 
     patches
         .iter()
-        .map(|row| {
+        .zip(siblings)
+        .map(|(row, block)| {
+            let mut paper = None;
             row.iter()
-                .enumerate()
-                .map(|(column, patch)| match baselines.get(column).and_then(|b| b.as_ref()) {
-                    Some(baseline) if clean_counts.get(column).is_some_and(|&n| n >= 1) => {
-                        measure_against(patch, baseline, options)
+                .zip(baselines.iter().zip(&clean_counts))
+                .map(|(patch, (baseline, &clean))| match baseline {
+                    Some(base) if clean > 0 => measure_against(patch, base, options),
+                    _ if block.kind == BlockKind::Multiple => {
+                        let level = paper
+                            .get_or_insert_with(|| block_paper(scan, transform, block, row));
+                        measure_patch_with_paper(patch, *level, options)
                     }
                     _ => measure_solo(patch, options),
                 })
@@ -938,6 +943,27 @@ pub fn sample_native(scan: &Gray, transform: &Homography, rect: Rect) -> Patch {
     Patch::from_values(values, width, height)
 }
 
+fn block_paper(scan: &Gray, transform: &Homography, block: &Block, patches: &[Patch]) -> f32 {
+    let paper = patches
+        .iter()
+        .flat_map(|patch| patch.values.iter().copied())
+        .fold(0.0f32, f32::max);
+    if block.kind != BlockKind::Multiple || paper >= 128.0 || block.cells.is_empty() {
+        return paper;
+    }
+    let mut probes = Vec::with_capacity(block.cells.len() * 2);
+    for cell in &block.cells {
+        let rect = cell.rect;
+        let gap = rect.height() * 0.5;
+        for y in [rect.y0 - gap, rect.y1 + gap] {
+            let point = transform.apply(Point::new(rect.center().x, y));
+            probes.push(scan.sample(point) as f32);
+        }
+    }
+    let lower_median = (probes.len() - 1) / 2;
+    paper.max(*probes.select_nth_unstable_by(lower_median, f32::total_cmp).1)
+}
+
 /// Measures every cell of a block on its own.
 pub fn measure_solo_block(
     scan: &Gray,
@@ -945,6 +971,17 @@ pub fn measure_solo_block(
     block: &Block,
     options: MeasureOptions,
 ) -> Vec<CellMeasure> {
+    if block.kind == BlockKind::Multiple {
+        return measure_solo_interior_block(
+            scan,
+            transform,
+            block,
+            MeasureOptions {
+                solo_inset: 0.0,
+                ..options
+            },
+        );
+    }
     block
         .cells
         .iter()
@@ -971,14 +1008,14 @@ pub fn measure_solo_interior_block(
         .iter()
         .map(|cell| sample_native(scan, transform, cell.rect))
         .collect();
-    let paper = patches
-        .iter()
-        .flat_map(|patch| patch.values.iter().copied())
-        .fold(0.0f32, f32::max);
-    let min_dim = options.erode.max(1) + 1;
+    let paper = block_paper(scan, transform, block, &patches);
+    let min_dim = options.erode.max(1).saturating_add(1);
     patches
         .iter()
         .map(|patch| {
+            if options.solo_inset <= 0.0 {
+                return measure_patch_with_paper(patch, paper, options);
+            }
             let interior = inset_patch(patch, options.solo_inset, min_dim);
             measure_patch_with_paper(&interior, paper, options)
         })

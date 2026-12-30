@@ -1162,6 +1162,29 @@ mod tests {
     }
 
     #[test]
+    fn multiple_ignores_a_bright_probe_outside_gray_paper() {
+        let mut template = Template::open("tests/cases/23/23.json").expect("template");
+        template.pages[0].blocks.retain(|b| b.question == Some(36));
+        let mut pixels = vec![210; 270 * 970];
+        for left in [126, 163] {
+            for y in 944..955 {
+                pixels[y * 270 + left..y * 270 + left + 14].fill(0);
+            }
+        }
+        pixels[937 * 270 + 138..937 * 270 + 140].fill(255);
+        let scan = Gray::new(270, 970, pixels).expect("scan");
+        let result = read_with_transform(
+            &template,
+            0,
+            &scan,
+            Homography::identity(),
+            Options::default(),
+        )
+        .expect("reading");
+        assert_eq!(result.multiple[0].selected, ["A", "B"]);
+    }
+
+    #[test]
     fn multiple_retry_preserves_the_original_mark() {
         let mut template = Template::open("tests/cases/23/23.json").expect("template");
         template.pages[0].blocks.retain(|b| b.question == Some(36));
